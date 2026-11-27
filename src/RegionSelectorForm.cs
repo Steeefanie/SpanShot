@@ -47,18 +47,22 @@ namespace SpanShot
         private readonly Bitmap _desktopSnapshot;
         private readonly Rectangle _virtualBounds;
         private readonly CaptureActionMode _presetMode;
-        private readonly List<Rectangle> _detectedWindows;
+        private readonly bool _windowShadowCapture;
+        private readonly List<DetectedWindowInfo> _detectedWindows;
 
         private Point _dragStart;
         private Rectangle _selectionRect;
         private Rectangle _hoverWindowRect;
+        private DetectedWindowInfo _hoverWindowInfo;
+        private DetectedWindowInfo _selectedWindowInfo;
+        private Bitmap _selectedWindowBitmap;
         private Rectangle _resizeInitialRect;
         private ResizeHitZone _activeDragZone = ResizeHitZone.None;
         private bool _isSelecting;
         private bool _hasSelection;
 
         private InlineAnnotateTool _activeTool = InlineAnnotateTool.None;
-        private int _selectedColorIndex = 0;      // Default Red (#FA5151)
+        private int _selectedColorIndex = 0;      // Default Red (#FF3B30)
         private int _selectedThicknessIndex = 1;  // 0=Thin, 1=Medium, 2=Thick
         private readonly List<AnnotationItem> _annotations = new List<AnnotationItem>();
         private AnnotationItem _currentDrawingItem;
@@ -97,15 +101,42 @@ namespace SpanShot
             }
         }
 
+        private bool IsWindowShadowSelectionActive
+        {
+            get
+            {
+                return _windowShadowCapture &&
+                       _presetMode == CaptureActionMode.None &&
+                       _selectedWindowInfo != null &&
+                       _selectedWindowInfo.SupportsWindowShadow;
+            }
+        }
+
+        private bool IsHoverWindowShadowActive
+        {
+            get
+            {
+                return _windowShadowCapture &&
+                       _presetMode == CaptureActionMode.None &&
+                       _hoverWindowInfo != null &&
+                       _hoverWindowInfo.SupportsWindowShadow;
+            }
+        }
+
         public CaptureActionMode ChosenAction { get; private set; }
         public Bitmap AnnotatedRegionBitmap { get; private set; }
+        public bool CapturedWithWindowShadow { get; private set; }
 
-        public RegionSelectorForm(CaptureActionMode presetMode = CaptureActionMode.None, IntPtr ignoreHwnd = default(IntPtr))
+        public RegionSelectorForm(
+            CaptureActionMode presetMode = CaptureActionMode.None,
+            IntPtr ignoreHwnd = default(IntPtr),
+            bool windowShadowCapture = true)
         {
             UiTheme.RefreshSystemTheme();
             _presetMode = presetMode;
+            _windowShadowCapture = windowShadowCapture;
             _virtualBounds = SystemInformation.VirtualScreen;
-            _detectedWindows = NativeMethods.GetVisibleWindowRectangles(ignoreHwnd);
+            _detectedWindows = NativeMethods.GetVisibleWindows(ignoreHwnd);
             _desktopSnapshot = ScreenCapturer.CaptureRegion(_virtualBounds);
 
             _toolbarFont = UiTheme.FontPx(13, false);
@@ -130,7 +161,7 @@ namespace SpanShot
             NativeMethods.EnsureTopMost(Handle);
             Activate();
             _mousePos = PointToClient(Cursor.Position);
-            _hoverWindowRect = FindHoveredWindowRect(_mousePos);
+            UpdateHoveredWindow(_mousePos);
             Invalidate();
         }
 
@@ -143,9 +174,11 @@ namespace SpanShot
                 {
                     _hasSelection = false;
                     _selectionRect = Rectangle.Empty;
+                    ClearSelectedWindow();
                     _activeTool = InlineAnnotateTool.None;
                     _annotations.Clear();
                     _activeDragZone = ResizeHitZone.None;
+                    UpdateHoveredWindow(_mousePos);
                     Invalidate();
                 }
                 else
@@ -190,6 +223,8 @@ namespace SpanShot
                 else if (_activeTool == InlineAnnotateTool.None &&
                          (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down || e.KeyCode == Keys.Left || e.KeyCode == Keys.Right))
                 {
+                    // Manual nudge/resize cancels window-shadow lock and switches to sharp rectangular selection
+                    ClearSelectedWindow();
                     int dx = e.KeyCode == Keys.Left ? -1 : (e.KeyCode == Keys.Right ? 1 : 0);
                     int dy = e.KeyCode == Keys.Up ? -1 : (e.KeyCode == Keys.Down ? 1 : 0);
                     if (e.Shift)
@@ -210,6 +245,7 @@ namespace SpanShot
 
         private void ConfirmScrollAction(CaptureActionMode scrollMode)
         {
+            CapturedWithWindowShadow = false;
             ChosenAction = scrollMode;
             DialogResult = DialogResult.OK;
             Close();
@@ -223,47 +259,162 @@ namespace SpanShot
             Close();
         }
 
-        private Bitmap RenderSelectedRegionWithAnnotations()
+        private void ClearSelectedWindow()
         {
-            Bitmap bmp = new Bitmap(_selectionRect.Width, _selectionRect.Height, PixelFormat.Format32bppArgb);
-            using (Graphics g = Graphics.FromImage(bmp))
+            _selectedWindowInfo = null;
+            if (_selectedWindowBitmap != null)
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.DrawImage(_desktopSnapshot,
-                    new Rectangle(0, 0, _selectionRect.Width, _selectionRect.Height),
-                    _selectionRect,
-                    GraphicsUnit.Pixel);
-
-                g.TranslateTransform(-_selectionRect.X, -_selectionRect.Y);
-                for (int i = 0; i < _annotations.Count; i++)
-                {
-                    DrawSingleAnnotation(g, _annotations[i]);
-                }
+                _selectedWindowBitmap.Dispose();
+                _selectedWindowBitmap = null;
             }
-            return bmp;
         }
 
-        private Rectangle FindHoveredWindowRect(Point localPt)
+        private Bitmap RenderSelectedRegionWithAnnotations()
+        {
+            Bitmap baseBmp = null;
+
+            if (IsWindowShadowSelectionActive)
+            {
+                Bitmap isolated = null;
+                if (_selectedWindowBitmap != null)
+                {
+                    isolated = (Bitmap)_selectedWindowBitmap.Clone();
+                }
+                else
+                {
+                    isolated = ScreenCapturer.TryCaptureWindowNative(_selectedWindowInfo, _detectedWindows);
+                }
+
+                if (isolated != null)
+                {
+                    if (isolated.Width == _selectionRect.Width && isolated.Height == _selectionRect.Height)
+                    {
+                        baseBmp = isolated;
+                    }
+                    else
+                    {
+                        baseBmp = new Bitmap(_selectionRect.Width, _selectionRect.Height, PixelFormat.Format32bppArgb);
+                        using (Graphics sg = Graphics.FromImage(baseBmp))
+                        {
+                            sg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            sg.DrawImage(isolated, new Rectangle(0, 0, _selectionRect.Width, _selectionRect.Height));
+                        }
+                        isolated.Dispose();
+                    }
+                }
+            }
+
+            if (baseBmp == null)
+            {
+                baseBmp = new Bitmap(_selectionRect.Width, _selectionRect.Height, PixelFormat.Format32bppArgb);
+                using (Graphics g = Graphics.FromImage(baseBmp))
+                {
+                    g.DrawImage(
+                        _desktopSnapshot,
+                        new Rectangle(0, 0, _selectionRect.Width, _selectionRect.Height),
+                        _selectionRect,
+                        GraphicsUnit.Pixel);
+                }
+            }
+
+            if (_annotations.Count > 0)
+            {
+                using (Graphics g = Graphics.FromImage(baseBmp))
+                {
+                    g.SmoothingMode = SmoothingMode.HighQuality;
+                    g.TranslateTransform(-_selectionRect.X, -_selectionRect.Y);
+                    for (int i = 0; i < _annotations.Count; i++)
+                    {
+                        DrawSingleAnnotation(g, _annotations[i]);
+                    }
+                }
+            }
+
+            if (IsWindowShadowSelectionActive)
+            {
+                CapturedWithWindowShadow = true;
+                float winScale = (_selectedWindowInfo != null && _selectedWindowInfo.DpiScale > 0.5f)
+                    ? _selectedWindowInfo.DpiScale
+                    : UiTheme.DpiScale;
+                float cornerR = (_selectedWindowInfo != null) ? _selectedWindowInfo.CornerRadiusPx : -1f;
+                try
+                {
+                    return ScreenCapturer.RenderWindowWithShadow(baseBmp, winScale, cornerR);
+                }
+                finally
+                {
+                    baseBmp.Dispose();
+                }
+            }
+
+            CapturedWithWindowShadow = false;
+            return baseBmp;
+        }
+
+        private static bool IsPointInsideRoundedBounds(Rectangle r, Point pt, float radiusPx)
+        {
+            if (!r.Contains(pt)) return false;
+            if (radiusPx < 1.5f) return true;
+
+            float rad = Math.Min(radiusPx, Math.Min(r.Width, r.Height) * 0.5f);
+            float cx = -1f;
+            float cy = -1f;
+
+            if (pt.X < r.Left + rad && pt.Y < r.Top + rad)
+            {
+                cx = r.Left + rad;
+                cy = r.Top + rad;
+            }
+            else if (pt.X > r.Right - rad && pt.Y < r.Top + rad)
+            {
+                cx = r.Right - rad;
+                cy = r.Top + rad;
+            }
+            else if (pt.X < r.Left + rad && pt.Y > r.Bottom - rad)
+            {
+                cx = r.Left + rad;
+                cy = r.Bottom - rad;
+            }
+            else if (pt.X > r.Right - rad && pt.Y > r.Bottom - rad)
+            {
+                cx = r.Right - rad;
+                cy = r.Bottom - rad;
+            }
+
+            if (cx < 0f) return true;
+            float dx = pt.X - cx;
+            float dy = pt.Y - cy;
+            return (dx * dx + dy * dy) <= (rad + 0.5f) * (rad + 0.5f);
+        }
+
+        private void UpdateHoveredWindow(Point localPt)
         {
             Point screenPt = new Point(localPt.X + _virtualBounds.X, localPt.Y + _virtualBounds.Y);
+            Rectangle viewBounds = new Rectangle(0, 0, Width, Height);
+
             for (int i = 0; i < _detectedWindows.Count; i++)
             {
-                Rectangle wr = _detectedWindows[i];
-                if (wr.Contains(screenPt))
+                DetectedWindowInfo info = _detectedWindows[i];
+                Rectangle wr = info.Bounds;
+                if (IsPointInsideRoundedBounds(wr, screenPt, info.CornerRadiusPx))
                 {
                     Rectangle localRect = new Rectangle(
                         wr.X - _virtualBounds.X,
                         wr.Y - _virtualBounds.Y,
                         wr.Width,
                         wr.Height);
-                    localRect.Intersect(new Rectangle(0, 0, Width, Height));
-                    if (localRect.Width >= 50 && localRect.Height >= 50)
+                    localRect.Intersect(viewBounds);
+                    if (localRect.Width >= 50 && localRect.Height >= 36)
                     {
-                        return localRect;
+                        _hoverWindowRect = localRect;
+                        _hoverWindowInfo = info;
+                        return;
                     }
                 }
             }
-            return Rectangle.Empty;
+
+            _hoverWindowRect = Rectangle.Empty;
+            _hoverWindowInfo = null;
         }
 
         private ResizeHitZone HitTestSelection(Point pt)
@@ -334,11 +485,12 @@ namespace SpanShot
                 {
                     _hasSelection = false;
                     _selectionRect = Rectangle.Empty;
+                    ClearSelectedWindow();
                     _activeTool = InlineAnnotateTool.None;
                     _annotations.Clear();
                     _activeDragZone = ResizeHitZone.None;
                     Cursor = Cursors.Cross;
-                    _hoverWindowRect = FindHoveredWindowRect(e.Location);
+                    UpdateHoveredWindow(e.Location);
                     Invalidate();
                 }
                 else
@@ -466,8 +618,10 @@ namespace SpanShot
                 }
             }
 
+            UpdateHoveredWindow(e.Location);
             _isSelecting = true;
             _hasSelection = false;
+            ClearSelectedWindow();
             _activeTool = InlineAnnotateTool.None;
             _annotations.Clear();
             _activeDragZone = ResizeHitZone.None;
@@ -508,9 +662,12 @@ namespace SpanShot
             }
             else if (_activeDragZone != ResizeHitZone.None)
             {
-                ApplyResizeOrMove(e.Location);
-                UpdateToolbarLayout();
-                Invalidate();
+                if (Math.Abs(e.X - _dragStart.X) > 1 || Math.Abs(e.Y - _dragStart.Y) > 1)
+                {
+                    ApplyResizeOrMove(e.Location);
+                    UpdateToolbarLayout();
+                    Invalidate();
+                }
             }
             else if (_hasSelection)
             {
@@ -526,13 +683,16 @@ namespace SpanShot
             }
             else
             {
-                _hoverWindowRect = FindHoveredWindowRect(e.Location);
+                UpdateHoveredWindow(e.Location);
                 Invalidate();
             }
         }
 
         private void ApplyResizeOrMove(Point pt)
         {
+            // Dragging selection or handles turns a window-shadow selection into a custom rectangular crop
+            ClearSelectedWindow();
+
             int dx = pt.X - _dragStart.X;
             int dy = pt.Y - _dragStart.Y;
             Rectangle r = _resizeInitialRect;
@@ -588,14 +748,22 @@ namespace SpanShot
             if (_isSelecting)
             {
                 _isSelecting = false;
-                if (_selectionRect.Width >= 30 && _selectionRect.Height >= 30)
+                if (_selectionRect.Width >= 12 && _selectionRect.Height >= 12)
                 {
+                    ClearSelectedWindow();
                     _hasSelection = true;
                 }
-                else if (_hoverWindowRect.Width >= 50 && _hoverWindowRect.Height >= 50)
+                else if (_hoverWindowRect.Width >= 50 && _hoverWindowRect.Height >= 36)
                 {
                     _selectionRect = _hoverWindowRect;
+                    ClearSelectedWindow();
+                    _selectedWindowInfo = _hoverWindowInfo;
                     _hasSelection = true;
+
+                    if (IsWindowShadowSelectionActive)
+                    {
+                        _selectedWindowBitmap = ScreenCapturer.TryCaptureWindowNative(_selectedWindowInfo, _detectedWindows);
+                    }
                 }
 
                 if (_hasSelection)
@@ -610,6 +778,7 @@ namespace SpanShot
                 else
                 {
                     _selectionRect = Rectangle.Empty;
+                    ClearSelectedWindow();
                 }
                 Invalidate();
             }
@@ -627,14 +796,27 @@ namespace SpanShot
             int pad = UiTheme.S(5);
             int btnH = barH - pad * 2;
             int iconW = UiTheme.S(32);
-            int scrollW = UiTheme.S(76);
             int finishW = UiTheme.S(38);
             int gap = UiTheme.S(2);
             int divGap = UiTheme.S(11);
 
+            int vScrollW = UiTheme.S(76);
+            int hScrollW = UiTheme.S(76);
+            try
+            {
+                using (Graphics g = CreateGraphics())
+                {
+                    int vw = (int)Math.Ceiling(g.MeasureString(L10n.ToolbarVerticalScrollBtn, _toolbarFont).Width) + UiTheme.S(16);
+                    int hw = (int)Math.Ceiling(g.MeasureString(L10n.ToolbarHorizontalScrollBtn, _toolbarFont).Width) + UiTheme.S(16);
+                    vScrollW = Math.Max(vScrollW, vw);
+                    hScrollW = Math.Max(hScrollW, hw);
+                }
+            }
+            catch { }
+
             int barWidth = pad * 2
                          + iconW * 3 + gap * 2 + divGap
-                         + scrollW * 2 + gap + divGap
+                         + vScrollW + hScrollW + gap + divGap
                          + iconW * 4 + finishW + gap * 4;
 
             int x = _selectionRect.Right - barWidth;
@@ -664,8 +846,8 @@ namespace SpanShot
             _btnArrowTool = new Rectangle(curX, btnY, iconW, btnH); curX += iconW + gap;
             _btnPenTool = new Rectangle(curX, btnY, iconW, btnH); curX += iconW + divGap;
 
-            _btnVerticalScroll = new Rectangle(curX, btnY, scrollW, btnH); curX += scrollW + gap;
-            _btnHorizontalScroll = new Rectangle(curX, btnY, scrollW, btnH); curX += scrollW + divGap;
+            _btnVerticalScroll = new Rectangle(curX, btnY, vScrollW, btnH); curX += vScrollW + gap;
+            _btnHorizontalScroll = new Rectangle(curX, btnY, hScrollW, btnH); curX += hScrollW + divGap;
 
             _btnUndoTool = new Rectangle(curX, btnY, iconW, btnH); curX += iconW + gap;
             _btnPin = new Rectangle(curX, btnY, iconW, btnH); curX += iconW + gap;
@@ -706,12 +888,37 @@ namespace SpanShot
 
             g.DrawImageUnscaled(_desktopSnapshot, 0, 0);
 
+            float hoverCornerR = (_hoverWindowInfo != null) ? _hoverWindowInfo.CornerRadiusPx : 0f;
+            float selCornerR = (_selectedWindowInfo != null) ? _selectedWindowInfo.CornerRadiusPx : 0f;
+
+            // If user clicked a partially occluded window, render its clean unoccluded native surface inside _selectionRect
+            if (IsWindowShadowSelectionActive && _selectedWindowBitmap != null && _selectionRect.Width > 0 && _selectionRect.Height > 0)
+            {
+                GraphicsState stIso = g.Save();
+                using (GraphicsPath isoClip = ScreenCapturer.CreateNativeWindowCornerPath(_selectionRect, selCornerR))
+                {
+                    g.SetClip(isoClip, CombineMode.Intersect);
+                    g.DrawImage(_selectedWindowBitmap, _selectionRect);
+                }
+                g.Restore(stIso);
+            }
+
             if (_selectionRect.Width > 0 && _selectionRect.Height > 0)
             {
                 using (SolidBrush dimBrush = new SolidBrush(Color.FromArgb(120, 0, 0, 0)))
                 using (Region dimRegion = new Region(new Rectangle(0, 0, Width, Height)))
                 {
-                    dimRegion.Exclude(_selectionRect);
+                    if (IsWindowShadowSelectionActive && selCornerR >= 1f)
+                    {
+                        using (GraphicsPath roundSel = ScreenCapturer.CreateNativeWindowCornerPath(_selectionRect, selCornerR))
+                        {
+                            dimRegion.Exclude(roundSel);
+                        }
+                    }
+                    else
+                    {
+                        dimRegion.Exclude(_selectionRect);
+                    }
                     g.FillRegion(dimBrush, dimRegion);
                 }
             }
@@ -723,12 +930,18 @@ namespace SpanShot
                     {
                         using (Region dimRegion = new Region(new Rectangle(0, 0, Width, Height)))
                         {
-                            dimRegion.Exclude(_hoverWindowRect);
+                            if (IsHoverWindowShadowActive && hoverCornerR >= 1f)
+                            {
+                                using (GraphicsPath roundHover = ScreenCapturer.CreateNativeWindowCornerPath(_hoverWindowRect, hoverCornerR))
+                                {
+                                    dimRegion.Exclude(roundHover);
+                                }
+                            }
+                            else
+                            {
+                                dimRegion.Exclude(_hoverWindowRect);
+                            }
                             g.FillRegion(dimBrush, dimRegion);
-                        }
-                        using (SolidBrush hoverTint = new SolidBrush(Color.FromArgb(38, 0, 0, 0)))
-                        {
-                            g.FillRectangle(hoverTint, _hoverWindowRect);
                         }
                     }
                     else
@@ -738,49 +951,75 @@ namespace SpanShot
                 }
             }
 
-            // Window hover frame (Apple UI Blue #007AFF)
+            // Window hover frame (Apple UI Blue #007AFF, hugging exact native DWM corner radius)
             if (!_hasSelection && !_isSelecting && _hoverWindowRect.Width > 8 && _hoverWindowRect.Height > 8)
             {
-                Rectangle insetHover = new Rectangle(
-                    _hoverWindowRect.X + 2,
-                    _hoverWindowRect.Y + 2,
-                    _hoverWindowRect.Width - 4,
-                    _hoverWindowRect.Height - 4);
-                using (Pen hoverPen = new Pen(UiTheme.WeChatGreen, Math.Max(3f, UiTheme.S(3))))
+                if (IsHoverWindowShadowActive && hoverCornerR >= 1f)
                 {
-                    g.DrawRectangle(hoverPen, insetHover);
+                    using (GraphicsPath roundHover = ScreenCapturer.CreateNativeWindowCornerPath(_hoverWindowRect, hoverCornerR))
+                    {
+                        GraphicsState stHov = g.Save();
+                        g.SetClip(roundHover, CombineMode.Intersect);
+                        using (Pen hoverPen = new Pen(UiTheme.WeChatGreen, Math.Max(4f, 5f * UiTheme.DpiScale)))
+                        {
+                            g.DrawPath(hoverPen, roundHover);
+                        }
+                        g.Restore(stHov);
+                    }
+                }
+                else
+                {
+                    Rectangle insetHover = new Rectangle(
+                        _hoverWindowRect.X + 2,
+                        _hoverWindowRect.Y + 2,
+                        _hoverWindowRect.Width - 4,
+                        _hoverWindowRect.Height - 4);
+                    using (Pen hoverPen = new Pen(UiTheme.WeChatGreen, Math.Max(3f, UiTheme.S(3))))
+                    {
+                        g.DrawRectangle(hoverPen, insetHover);
+                    }
                 }
             }
 
             if (!_hasSelection && !_isSelecting)
             {
                 string prompt = _presetMode == CaptureActionMode.VerticalScroll
-                    ? "纵向长截图 · 请拖动框选区域或点击窗口 (Esc 退出)"
+                    ? L10n.PromptVerticalScroll
                     : (_presetMode == CaptureActionMode.HorizontalScroll
-                        ? "横向长截图 · 请拖动框选区域或点击窗口 (Esc 退出)"
-                        : "请拖动框选区域或点击窗口 (Esc 退出)");
+                        ? L10n.PromptHorizontalScroll
+                        : L10n.PromptNormalCapture);
                 SizeF psz = g.MeasureString(prompt, _toolbarFont);
-                int pw = (int)psz.Width + UiTheme.S(28);
+                int pw = (int)Math.Ceiling(psz.Width) + UiTheme.S(28);
                 int ph = UiTheme.S(34);
-                Rectangle primary = Screen.PrimaryScreen.Bounds;
-                int px = (primary.Left - _virtualBounds.Left) + (primary.Width - pw) / 2;
-                int py = (primary.Top - _virtualBounds.Top) + UiTheme.S(24);
+                Rectangle activeScr = Screen.FromPoint(Cursor.Position).Bounds;
+                int px = (activeScr.Left - _virtualBounds.Left) + (activeScr.Width - pw) / 2;
+                int py = (activeScr.Top - _virtualBounds.Top) + UiTheme.S(26);
                 Rectangle promptRect = new Rectangle(px, py, pw, ph);
                 using (SolidBrush pbg = new SolidBrush(UiTheme.ToolbarBg))
                 using (SolidBrush pfg = new SolidBrush(UiTheme.TextPrimary))
                 using (Pen pborder = new Pen(UiTheme.WeChatGreen, 1.5f))
-                using (StringFormat psf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                using (StringFormat psf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
                 {
-                    UiTheme.FillRoundedRect(g, pbg, promptRect, UiTheme.S(6));
-                    UiTheme.DrawRoundedRect(g, pborder, promptRect, UiTheme.S(6));
+                    UiTheme.FillRoundedRect(g, pbg, promptRect, UiTheme.S(8));
+                    UiTheme.DrawRoundedRect(g, pborder, promptRect, UiTheme.S(8));
                     g.DrawString(prompt, _toolbarFont, pfg, promptRect, psf);
                 }
             }
 
             if (_selectionRect.Width > 0 && _selectionRect.Height > 0)
             {
-                Region oldClip = g.Clip;
-                g.SetClip(_selectionRect);
+                GraphicsState stAnn = g.Save();
+                if (IsWindowShadowSelectionActive && selCornerR >= 1f)
+                {
+                    using (GraphicsPath clipPath = ScreenCapturer.CreateNativeWindowCornerPath(_selectionRect, selCornerR))
+                    {
+                        g.SetClip(clipPath, CombineMode.Intersect);
+                    }
+                }
+                else
+                {
+                    g.SetClip(_selectionRect, CombineMode.Intersect);
+                }
                 for (int i = 0; i < _annotations.Count; i++)
                 {
                     DrawSingleAnnotation(g, _annotations[i]);
@@ -789,11 +1028,27 @@ namespace SpanShot
                 {
                     DrawSingleAnnotation(g, _currentDrawingItem);
                 }
-                g.Clip = oldClip;
+                g.Restore(stAnn);
 
-                using (Pen borderPen = new Pen(UiTheme.WeChatGreen, Math.Max(1.5f, 1.5f * UiTheme.DpiScale)))
+                if (IsWindowShadowSelectionActive && selCornerR >= 1f)
                 {
-                    g.DrawRectangle(borderPen, _selectionRect);
+                    using (GraphicsPath selPath = ScreenCapturer.CreateNativeWindowCornerPath(_selectionRect, selCornerR))
+                    {
+                        GraphicsState stSel = g.Save();
+                        g.SetClip(selPath, CombineMode.Intersect);
+                        using (Pen borderPen = new Pen(UiTheme.WeChatGreen, Math.Max(3f, 3.0f * UiTheme.DpiScale)))
+                        {
+                            g.DrawPath(borderPen, selPath);
+                        }
+                        g.Restore(stSel);
+                    }
+                }
+                else
+                {
+                    using (Pen borderPen = new Pen(UiTheme.WeChatGreen, Math.Max(1.5f, 1.5f * UiTheme.DpiScale)))
+                    {
+                        g.DrawRectangle(borderPen, _selectionRect);
+                    }
                 }
 
                 if (_annotations.Count == 0 && _activeTool == InlineAnnotateTool.None)
@@ -810,20 +1065,22 @@ namespace SpanShot
                     DrawWeChatSquareHandle(g, _selectionRect.Left, midY);
                 }
 
-                // WeChat-style top-left W x H tag
-                string sizeText = string.Format("{0} × {1}", _selectionRect.Width, _selectionRect.Height);
+                // Top-left W x H tag (shows rounded shadow indicator when window-shadow mode is active)
+                string sizeText = IsWindowShadowSelectionActive
+                    ? L10n.SizeBadgeWithWindowShadow(_selectionRect.Width, _selectionRect.Height)
+                    : string.Format("{0} × {1} px", _selectionRect.Width, _selectionRect.Height);
                 SizeF textSize = g.MeasureString(sizeText, _badgeFont);
-                int bw = (int)textSize.Width + UiTheme.S(12);
-                int bh = (int)textSize.Height + UiTheme.S(6);
-                int bx = _selectionRect.Left;
+                int bw = (int)Math.Ceiling(textSize.Width) + UiTheme.S(12);
+                int bh = (int)Math.Ceiling(textSize.Height) + UiTheme.S(6);
+                int bx = Math.Max(6, Math.Min(Width - bw - 6, _selectionRect.Left));
                 int by = _selectionRect.Top - bh - UiTheme.S(4);
                 if (by < 6) by = _selectionRect.Top + UiTheme.S(4);
 
                 Rectangle badgeRect = new Rectangle(bx, by, bw, bh);
-                using (SolidBrush badgeBg = new SolidBrush(Color.FromArgb(220, 36, 36, 36)))
-                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                using (SolidBrush badgeBg = new SolidBrush(Color.FromArgb(225, 36, 36, 36)))
+                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
                 {
-                    UiTheme.FillRoundedRect(g, badgeBg, badgeRect, UiTheme.S(3));
+                    UiTheme.FillRoundedRect(g, badgeBg, badgeRect, UiTheme.S(4));
                     g.DrawString(sizeText, _badgeFont, Brushes.White, badgeRect, sf);
                 }
             }
@@ -844,8 +1101,8 @@ namespace SpanShot
             using (Pen borderPen = new Pen(UiTheme.ToolbarBorder, 1f))
             using (Pen divPen = new Pen(UiTheme.DividerColor, 1f))
             {
-                UiTheme.FillRoundedRect(g, bgBrush, _toolbarBounds, UiTheme.S(4));
-                UiTheme.DrawRoundedRect(g, borderPen, _toolbarBounds, UiTheme.S(4));
+                UiTheme.FillRoundedRect(g, bgBrush, _toolbarBounds, UiTheme.S(6));
+                UiTheme.DrawRoundedRect(g, borderPen, _toolbarBounds, UiTheme.S(6));
 
                 // Annotation icon buttons
                 Color iconFg = UiTheme.TextPrimary;
@@ -862,13 +1119,13 @@ namespace SpanShot
                 g.DrawLine(divPen, div1X, _toolbarBounds.Top + UiTheme.S(9), div1X, _toolbarBounds.Bottom - UiTheme.S(9));
 
                 // Long Screenshot buttons (Vertical & Horizontal)
-                UiTheme.DrawPillButton(g, _btnVerticalScroll, "纵向长截",
+                UiTheme.DrawPillButton(g, _btnVerticalScroll, L10n.ToolbarVerticalScrollBtn,
                     _btnVerticalScroll.Contains(_mousePos) ? UiTheme.ToolbarHover : Color.Transparent,
-                    false, false, 3, _toolbarFont, iconFg);
+                    false, false, 4, _toolbarFont, iconFg);
 
-                UiTheme.DrawPillButton(g, _btnHorizontalScroll, "横向长截",
+                UiTheme.DrawPillButton(g, _btnHorizontalScroll, L10n.ToolbarHorizontalScrollBtn,
                     _btnHorizontalScroll.Contains(_mousePos) ? UiTheme.ToolbarHover : Color.Transparent,
-                    false, false, 3, _toolbarFont, iconFg);
+                    false, false, 4, _toolbarFont, iconFg);
 
                 int div2X = _btnHorizontalScroll.Right + UiTheme.S(5);
                 g.DrawLine(divPen, div2X, _toolbarBounds.Top + UiTheme.S(9), div2X, _toolbarBounds.Bottom - UiTheme.S(9));
@@ -891,31 +1148,33 @@ namespace SpanShot
                 UiTheme.DrawIconCheck(g, _btnCopyFinish, UiTheme.WeChatGreen);
             }
 
-            // Draw hover tooltip for icon buttons
+            // Draw hover tooltip for buttons
             string tip = null;
             Rectangle tipTarget = Rectangle.Empty;
-            if (_btnRectTool.Contains(_mousePos)) { tip = "矩形"; tipTarget = _btnRectTool; }
-            else if (_btnArrowTool.Contains(_mousePos)) { tip = "箭头"; tipTarget = _btnArrowTool; }
-            else if (_btnPenTool.Contains(_mousePos)) { tip = "画笔"; tipTarget = _btnPenTool; }
-            else if (_btnUndoTool.Contains(_mousePos)) { tip = "撤销"; tipTarget = _btnUndoTool; }
-            else if (_btnPin.Contains(_mousePos)) { tip = "贴图"; tipTarget = _btnPin; }
-            else if (_btnSave.Contains(_mousePos)) { tip = "保存"; tipTarget = _btnSave; }
-            else if (_btnCancel.Contains(_mousePos)) { tip = "退出"; tipTarget = _btnCancel; }
-            else if (_btnCopyFinish.Contains(_mousePos)) { tip = "完成"; tipTarget = _btnCopyFinish; }
+            if (_btnRectTool.Contains(_mousePos)) { tip = L10n.TipRectTool; tipTarget = _btnRectTool; }
+            else if (_btnArrowTool.Contains(_mousePos)) { tip = L10n.TipArrowTool; tipTarget = _btnArrowTool; }
+            else if (_btnPenTool.Contains(_mousePos)) { tip = L10n.TipPenTool; tipTarget = _btnPenTool; }
+            else if (_btnVerticalScroll.Contains(_mousePos)) { tip = L10n.TipVerticalScroll; tipTarget = _btnVerticalScroll; }
+            else if (_btnHorizontalScroll.Contains(_mousePos)) { tip = L10n.TipHorizontalScroll; tipTarget = _btnHorizontalScroll; }
+            else if (_btnUndoTool.Contains(_mousePos)) { tip = L10n.TipUndo; tipTarget = _btnUndoTool; }
+            else if (_btnPin.Contains(_mousePos)) { tip = L10n.TipPin; tipTarget = _btnPin; }
+            else if (_btnSave.Contains(_mousePos)) { tip = L10n.TipSave; tipTarget = _btnSave; }
+            else if (_btnCancel.Contains(_mousePos)) { tip = L10n.TipCancel; tipTarget = _btnCancel; }
+            else if (_btnCopyFinish.Contains(_mousePos)) { tip = L10n.TipFinish; tipTarget = _btnCopyFinish; }
 
             if (tip != null)
             {
                 SizeF tsz = g.MeasureString(tip, _tooltipFont);
-                int tw = (int)tsz.Width + UiTheme.S(12);
+                int tw = (int)Math.Ceiling(tsz.Width) + UiTheme.S(14);
                 int th = UiTheme.S(24);
-                int tx = tipTarget.Left + (tipTarget.Width - tw) / 2;
+                int tx = Math.Max(6, Math.Min(Width - tw - 6, tipTarget.Left + (tipTarget.Width - tw) / 2));
                 int ty = _toolbarBounds.Top - th - UiTheme.S(4);
                 if (ty < 4) ty = _toolbarBounds.Bottom + UiTheme.S(4);
                 Rectangle tipRect = new Rectangle(tx, ty, tw, th);
                 using (SolidBrush tb = new SolidBrush(Color.FromArgb(235, 32, 32, 32)))
-                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
                 {
-                    UiTheme.FillRoundedRect(g, tb, tipRect, UiTheme.S(3));
+                    UiTheme.FillRoundedRect(g, tb, tipRect, UiTheme.S(4));
                     g.DrawString(tip, _tooltipFont, Brushes.White, tipRect, sf);
                 }
             }
@@ -969,9 +1228,12 @@ namespace SpanShot
         private static void DrawIconBtnBg(Graphics g, Rectangle rect, bool active, bool hovered)
         {
             if (!active && !hovered) return;
-            using (SolidBrush b = new SolidBrush(active ? Color.FromArgb(72, 72, 72) : UiTheme.ToolbarHover))
+            Color fill = active
+                ? (UiTheme.IsDarkMode ? Color.FromArgb(62, 62, 66) : Color.FromArgb(224, 236, 255))
+                : UiTheme.ToolbarHover;
+            using (SolidBrush b = new SolidBrush(fill))
             {
-                UiTheme.FillRoundedRect(g, b, rect, UiTheme.S(3));
+                UiTheme.FillRoundedRect(g, b, rect, UiTheme.S(4));
             }
         }
 
@@ -997,12 +1259,7 @@ namespace SpanShot
             }
             else if (item.Tool == InlineAnnotateTool.Arrow)
             {
-                using (Pen p = new Pen(item.Color, strokeW))
-                {
-                    p.StartCap = LineCap.Round;
-                    p.CustomEndCap = new AdjustableArrowCap(4.5f, 5.5f, true);
-                    g.DrawLine(p, item.StartPt, item.EndPt);
-                }
+                UiTheme.DrawAnnotationArrow(g, item.StartPt, item.EndPt, item.Color, strokeW);
             }
             else if (item.Tool == InlineAnnotateTool.Pen && item.PenPoints != null && item.PenPoints.Count >= 2)
             {
@@ -1028,6 +1285,7 @@ namespace SpanShot
             if (disposing)
             {
                 if (_desktopSnapshot != null) _desktopSnapshot.Dispose();
+                if (_selectedWindowBitmap != null) _selectedWindowBitmap.Dispose();
                 if (_toolbarFont != null) _toolbarFont.Dispose();
                 if (_badgeFont != null) _badgeFont.Dispose();
                 if (_tooltipFont != null) _tooltipFont.Dispose();

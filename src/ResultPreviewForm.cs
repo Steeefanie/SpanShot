@@ -71,7 +71,7 @@ namespace SpanShot
             UiTheme.RefreshSystemTheme();
             UpdateWindowTitle();
             Icon = AppIcon.GetWindowIcon();
-            Size = new Size(UiTheme.S(960), UiTheme.S(680));
+            Size = new Size(UiTheme.S(980), UiTheme.S(680));
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = UiTheme.BgDark;
             ForeColor = UiTheme.TextPrimary;
@@ -90,50 +90,44 @@ namespace SpanShot
             int gap = UiTheme.S(6);
             int curX = UiTheme.S(14);
 
-            _btnToolPan = CreateButton("浏览", new Point(curX, y), new Size(UiTheme.S(60), h), UiTheme.BgPill, btnFont);
+            _btnToolPan = CreateMeasuredButton(L10n.PreviewPan, ref curX, y, h, UiTheme.S(58), gap, UiTheme.BgPill, btnFont);
             _btnToolPan.Click += (s, e) => SelectTool(EditTool.PanBrowse);
-            curX += _btnToolPan.Width + gap;
 
-            _btnToolRect = CreateButton("方框", new Point(curX, y), new Size(UiTheme.S(60), h), UiTheme.BgPill, btnFont);
+            _btnToolRect = CreateMeasuredButton(L10n.PreviewRect, ref curX, y, h, UiTheme.S(58), gap, UiTheme.BgPill, btnFont);
             _btnToolRect.Click += (s, e) => SelectTool(EditTool.Rectangle);
-            curX += _btnToolRect.Width + gap;
 
-            _btnToolArrow = CreateButton("箭头", new Point(curX, y), new Size(UiTheme.S(60), h), UiTheme.BgPill, btnFont);
+            _btnToolArrow = CreateMeasuredButton(L10n.PreviewArrow, ref curX, y, h, UiTheme.S(58), gap, UiTheme.BgPill, btnFont);
             _btnToolArrow.Click += (s, e) => SelectTool(EditTool.Arrow);
-            curX += _btnToolArrow.Width + gap;
 
-            _btnToolPen = CreateButton("画笔", new Point(curX, y), new Size(UiTheme.S(60), h), UiTheme.BgPill, btnFont);
+            _btnToolPen = CreateMeasuredButton(L10n.PreviewPen, ref curX, y, h, UiTheme.S(58), gap, UiTheme.BgPill, btnFont);
             _btnToolPen.Click += (s, e) => SelectTool(EditTool.Pen);
-            curX += _btnToolPen.Width + gap;
 
-            _btnToolCrop = CreateButton("裁剪", new Point(curX, y), new Size(UiTheme.S(60), h), UiTheme.BgPill, btnFont);
+            _btnToolCrop = CreateMeasuredButton(L10n.PreviewCrop, ref curX, y, h, UiTheme.S(58), gap, UiTheme.BgPill, btnFont);
             _btnToolCrop.Click += (s, e) => SelectTool(EditTool.Crop);
-            curX += _btnToolCrop.Width + gap;
 
-            _btnUndo = CreateButton("撤销", new Point(curX, y), new Size(UiTheme.S(60), h), UiTheme.BgPill, btnFont);
+            _btnUndo = CreateMeasuredButton(L10n.PreviewUndo, ref curX, y, h, UiTheme.S(58), UiTheme.S(14), UiTheme.BgPill, btnFont);
             _btnUndo.Enabled = false;
             _btnUndo.Click += (s, e) => PerformUndo();
-            curX += _btnUndo.Width + UiTheme.S(16);
 
-            _btnZoomToggle = CreateButton(_fitToWindow ? "100%" : "适应窗口",
-                new Point(curX, y), new Size(UiTheme.S(80), h), UiTheme.BgPill, btnFont);
+            int zoomMinW = Math.Max(UiTheme.S(76), MeasureButtonWidth(L10n.PreviewFitWindow, btnFont));
+            zoomMinW = Math.Max(zoomMinW, MeasureButtonWidth("100%", btnFont));
+            _btnZoomToggle = CreateButton(_fitToWindow ? "100%" : L10n.PreviewFitWindow,
+                new Point(curX, y), new Size(zoomMinW, h), UiTheme.BgPill, btnFont);
             _btnZoomToggle.Click += (s, e) =>
             {
                 _fitToWindow = !_fitToWindow;
-                _btnZoomToggle.Text = _fitToWindow ? "100%" : "适应窗口";
+                _btnZoomToggle.Text = _fitToWindow ? "100%" : L10n.PreviewFitWindow;
                 UpdateZoomLayout();
             };
             curX += _btnZoomToggle.Width + gap;
 
-            Button btnPin = CreateButton("钉选", new Point(curX, y), new Size(UiTheme.S(68), h), UiTheme.BgPill, btnFont);
+            Button btnPin = CreateMeasuredButton(L10n.PreviewPin, ref curX, y, h, UiTheme.S(64), gap, UiTheme.BgPill, btnFont);
             btnPin.Click += (s, e) => PinToDesktop();
-            curX += btnPin.Width + gap;
 
-            Button btnSaveAs = CreateButton("下载", new Point(curX, y), new Size(UiTheme.S(68), h), UiTheme.BgPill, btnFont);
+            Button btnSaveAs = CreateMeasuredButton(L10n.PreviewSave, ref curX, y, h, UiTheme.S(64), gap, UiTheme.BgPill, btnFont);
             btnSaveAs.Click += (s, e) => SaveToFile();
-            curX += btnSaveAs.Width + gap;
 
-            Button btnCopyClose = CreateButton("完成", new Point(curX, y), new Size(UiTheme.S(84), h), UiTheme.WeChatGreen, btnFont);
+            Button btnCopyClose = CreateMeasuredButton(L10n.PreviewFinish, ref curX, y, h, UiTheme.S(80), 0, UiTheme.WeChatGreen, btnFont);
             btnCopyClose.ForeColor = Color.White;
             btnCopyClose.Click += (s, e) =>
             {
@@ -153,7 +147,7 @@ namespace SpanShot
             topBar.Controls.Add(btnSaveAs);
             topBar.Controls.Add(btnCopyClose);
 
-            int statusX = curX + btnCopyClose.Width + UiTheme.S(12);
+            int statusX = curX + UiTheme.S(12);
             _statusLabel = new Label
             {
                 AutoSize = false,
@@ -162,7 +156,7 @@ namespace SpanShot
                 Font = UiTheme.FontPx(12, false),
                 ForeColor = UiTheme.TextSecondary,
                 BackColor = Color.Transparent,
-                Bounds = new Rectangle(statusX, y, Math.Max(UiTheme.S(80), Width - statusX - UiTheme.S(24)), h),
+                Bounds = new Rectangle(statusX, y, Math.Max(UiTheme.S(80), ClientSize.Width - statusX - UiTheme.S(16)), h),
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
                 Text = string.Empty
             };
@@ -228,6 +222,25 @@ namespace SpanShot
             if (btn == null) return;
             btn.BackColor = active ? activeColor : UiTheme.BgPill;
             btn.ForeColor = active ? Color.White : UiTheme.TextPrimary;
+        }
+
+        private static int MeasureButtonWidth(string text, Font font)
+        {
+            Size sz = TextRenderer.MeasureText(
+                text ?? string.Empty,
+                font,
+                new Size(int.MaxValue, int.MaxValue),
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+            return sz.Width + UiTheme.S(22);
+        }
+
+        private static Button CreateMeasuredButton(
+            string text, ref int curX, int y, int h, int minW, int gapAfter, Color backColor, Font font)
+        {
+            int w = Math.Max(minW, MeasureButtonWidth(text, font));
+            Button btn = CreateButton(text, new Point(curX, y), new Size(w, h), backColor, font);
+            curX += w + gapAfter;
+            return btn;
         }
 
         private static Button CreateButton(string text, Point location, Size size, Color backColor, Font font)
@@ -433,12 +446,7 @@ namespace SpanShot
             }
             else if (tool == EditTool.Arrow)
             {
-                using (Pen p = new Pen(UiTheme.AnnotColors[0], UiTheme.S(3)))
-                {
-                    p.StartCap = LineCap.Round;
-                    p.CustomEndCap = new AdjustableArrowCap(4.5f, 5.5f, true);
-                    g.DrawLine(p, p1, p2);
-                }
+                UiTheme.DrawAnnotationArrow(g, p1, p2, UiTheme.AnnotColors[0], UiTheme.S(3));
             }
         }
 
@@ -522,7 +530,7 @@ namespace SpanShot
 
         private void CopyToClipboardSafe()
         {
-            try { Clipboard.SetImage(_workingBitmap); } catch { }
+            UiTheme.CopyBitmapToClipboard(_workingBitmap);
         }
 
         private void PinToDesktop()
@@ -548,7 +556,7 @@ namespace SpanShot
         {
             using (SaveFileDialog sfd = new SaveFileDialog())
             {
-                sfd.Filter = "PNG 图像 (*.png)|*.png|JPEG 图像 (*.jpg)|*.jpg";
+                sfd.Filter = L10n.SaveFileFilter;
                 sfd.DefaultExt = "png";
                 if (!string.IsNullOrEmpty(_initialSaveDir) && System.IO.Directory.Exists(_initialSaveDir))
                 {
@@ -558,11 +566,9 @@ namespace SpanShot
 
                 if (sfd.ShowDialog(this) == DialogResult.OK)
                 {
-                    ImageFormat fmt = sfd.FileName.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase)
-                        ? ImageFormat.Jpeg : ImageFormat.Png;
-                    _workingBitmap.Save(sfd.FileName, fmt);
+                    UiTheme.SaveBitmapToFile(_workingBitmap, sfd.FileName);
                     ManuallySaved = true;
-                    ShowInlineNotice("已保存", UiTheme.WeChatGreen);
+                    ShowInlineNotice(L10n.SavedShort, UiTheme.WeChatGreen);
                 }
             }
         }
@@ -572,7 +578,7 @@ namespace SpanShot
             base.OnKeyDown(e);
             if (e.KeyCode == Keys.Escape) Close();
             else if (e.KeyCode == Keys.Enter) { CopyToClipboardSafe(); ConfirmedCopy = true; Close(); }
-            else if (e.Control && e.KeyCode == Keys.C) { CopyToClipboardSafe(); ShowInlineNotice("已复制到剪贴板", UiTheme.WeChatGreen); }
+            else if (e.Control && e.KeyCode == Keys.C) { CopyToClipboardSafe(); ShowInlineNotice(L10n.CopiedToClipboardShort, UiTheme.WeChatGreen); }
             else if (e.Control && e.KeyCode == Keys.S) SaveToFile();
             else if (e.Control && e.KeyCode == Keys.Z) PerformUndo();
         }

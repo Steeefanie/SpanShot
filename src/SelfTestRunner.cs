@@ -19,11 +19,12 @@ namespace SpanShot
             bool tVertPass = TestSparseExcelTableVerticalStitchingNoLineShift();
             bool tHorizPass = TestSparseExcelTableHorizontalStitchingNoLineShift();
             bool webTablePass = TestEnterpriseWebTableWithWideFrozenLeftAndStaticTopBottom();
+            bool v120Pass = TestV120FeaturesAndLocalization();
 
             Console.WriteLine("----------------------------------------------------");
-            if (vPass && hPass && sPass && tVertPass && tHorizPass && webTablePass)
+            if (vPass && hPass && sPass && tVertPass && tHorizPass && webTablePass && v120Pass)
             {
-                Console.WriteLine("OVERALL RESULT: ALL 6 TEST SUITES PASSED (100% Pixel-Exact, 0 Line Shift)");
+                Console.WriteLine("OVERALL RESULT: ALL 7 TEST SUITES PASSED (100% Pixel-Exact + v1.2.0 Parity Verified)");
                 return 0;
             }
             else
@@ -755,6 +756,154 @@ namespace SpanShot
                 g.DrawString("合计:", fReg, Brushes.Black, 105, sbY + 24);
             }
             return bmp;
+        }
+
+        private static bool TestV120FeaturesAndLocalization()
+        {
+            Console.WriteLine("\n[Test 7] v1.2.0 Parity (Version + 10-Language L10n + Window Shadow PNG + Ceramic Icon & Transparent Tray)");
+
+            // 1. Version check
+            if (!string.Equals(UpdateManager.CurrentVersion, "1.2.0", StringComparison.Ordinal))
+            {
+                Console.WriteLine("  -> [FAIL] Expected version 1.2.0, got: " + UpdateManager.CurrentVersion);
+                return false;
+            }
+            Console.WriteLine("  Version Check: v" + UpdateManager.CurrentVersion + " OK");
+
+            // 2. 10-language localization & locale code resolution
+            AppLanguage savedLang = L10n.Current;
+            try
+            {
+                if (AppLanguageExtensions.AllLanguages.Length != 10)
+                {
+                    Console.WriteLine("  -> [FAIL] Expected 10 languages!");
+                    return false;
+                }
+                if (AppLanguageExtensions.FromCode("zh-CN") != AppLanguage.ZhHans ||
+                    AppLanguageExtensions.FromCode("zh-TW") != AppLanguage.ZhHant ||
+                    AppLanguageExtensions.FromCode("zh-HK") != AppLanguage.ZhHant ||
+                    AppLanguageExtensions.FromCode("en-US") != AppLanguage.En ||
+                    AppLanguageExtensions.FromCode("ja-JP") != AppLanguage.Ja ||
+                    AppLanguageExtensions.FromCode("ko-KR") != AppLanguage.Ko ||
+                    AppLanguageExtensions.FromCode("fr-FR") != AppLanguage.Fr ||
+                    AppLanguageExtensions.FromCode("de-DE") != AppLanguage.De ||
+                    AppLanguageExtensions.FromCode("es-ES") != AppLanguage.Es ||
+                    AppLanguageExtensions.FromCode("pt-BR") != AppLanguage.Pt ||
+                    AppLanguageExtensions.FromCode("ru-RU") != AppLanguage.Ru)
+                {
+                    Console.WriteLine("  -> [FAIL] Locale code resolution mismatch!");
+                    return false;
+                }
+
+                for (int i = 0; i < AppLanguageExtensions.AllLanguages.Length; i++)
+                {
+                    AppLanguage lang = AppLanguageExtensions.AllLanguages[i];
+                    L10n.SetLanguage(lang, false);
+                    if (string.IsNullOrEmpty(L10n.StartCapture) ||
+                        string.IsNullOrEmpty(L10n.SectionCaptureAndSave) ||
+                        string.IsNullOrEmpty(L10n.WindowShadowLabel) ||
+                        string.IsNullOrEmpty(L10n.WindowShadowHint) ||
+                        string.IsNullOrEmpty(L10n.SectionSystemAndBg) ||
+                        string.IsNullOrEmpty(L10n.PreviewFinish))
+                    {
+                        Console.WriteLine("  -> [FAIL] Empty localized string in " + lang.ToCode());
+                        return false;
+                    }
+                }
+                Console.WriteLine("  10-Language L10n Matrix: zh-Hans / zh-Hant / en / ja / ko / fr / de / es / pt / ru OK");
+            }
+            finally
+            {
+                L10n.SetLanguage(savedLang, false);
+            }
+
+            // 3. Window rounded-corner + dual drop shadow transparent PNG rendering (200% DPI scale = 2.0)
+            using (Bitmap winSrc = new Bitmap(200, 140, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(winSrc))
+                {
+                    g.Clear(Color.FromArgb(255, 64, 128, 220));
+                }
+                using (Bitmap shadowed = ScreenCapturer.RenderWindowWithShadow(winSrc, 2.0f))
+                {
+                    // Expected padding at 2.0x: L=76, R=76, T=52, B=100 -> 352 x 292
+                    if (shadowed.Width != 352 || shadowed.Height != 292)
+                    {
+                        Console.WriteLine("  -> [FAIL] Shadowed bitmap size mismatch: " + shadowed.Width + "x" + shadowed.Height);
+                        return false;
+                    }
+                    Color cornerAlpha = shadowed.GetPixel(0, 0);
+                    Color centerPx = shadowed.GetPixel(176, 122);
+                    Color maskedWinCorner = shadowed.GetPixel(76, 52);
+                    Color bottomShadowPx = shadowed.GetPixel(176, 216);
+
+                    if (cornerAlpha.A != 0)
+                    {
+                        Console.WriteLine("  -> [FAIL] Outer PNG corner is not 100% transparent! Alpha=" + cornerAlpha.A);
+                        return false;
+                    }
+                    if (centerPx.A != 255 || Math.Abs(centerPx.R - 64) > 1 || Math.Abs(centerPx.G - 128) > 1 || Math.Abs(centerPx.B - 220) > 1)
+                    {
+                        Console.WriteLine("  -> [FAIL] Window interior RGB/Alpha altered!");
+                        return false;
+                    }
+                    if (maskedWinCorner.A > 40)
+                    {
+                        Console.WriteLine("  -> [FAIL] Window corner was not superellipse-masked! Alpha=" + maskedWinCorner.A);
+                        return false;
+                    }
+                    if (bottomShadowPx.A < 5 || bottomShadowPx.A > 130)
+                    {
+                        Console.WriteLine("  -> [FAIL] Unexpected drop shadow alpha beneath window: Alpha=" + bottomShadowPx.A);
+                        return false;
+                    }
+                    Console.WriteLine("  Window Shadow PNG (2x DPI): Size=352x292, OuterAlpha=0, DropShadowAlpha=" + bottomShadowPx.A + " OK");
+                }
+            }
+
+            // 4. v1.2.0 Ceramic-White AppIcon & 100% Transparent TrayIcon
+            using (Bitmap appBmp = AppIcon.RenderIconBitmap(256))
+            using (Bitmap trayBmp = AppIcon.RenderTrayIconBitmap(32, Color.White))
+            {
+                Color appOuter = appBmp.GetPixel(0, 0);
+                Color appCeramicTop = appBmp.GetPixel(128, 30);
+                Color appCenterJewel = appBmp.GetPixel(128, 128);
+
+                if (appOuter.A != 0)
+                {
+                    Console.WriteLine("  -> [FAIL] AppIcon outer corner not transparent! Alpha=" + appOuter.A);
+                    return false;
+                }
+                if (appCeramicTop.A != 255 || appCeramicTop.R < 235 || appCeramicTop.G < 235 || appCeramicTop.B < 235)
+                {
+                    Console.WriteLine("  -> [FAIL] AppIcon squircle is not ceramic white! RGB=" + appCeramicTop);
+                    return false;
+                }
+                if (appCenterJewel.A != 255 || appCenterJewel.B < appCenterJewel.R + 60)
+                {
+                    Console.WriteLine("  -> [FAIL] AppIcon center Apple-Blue jewel missing! RGB=" + appCenterJewel);
+                    return false;
+                }
+
+                Color trayCorner = trayBmp.GetPixel(0, 0);
+                Color trayTopGap = trayBmp.GetPixel(16, 4);
+                Color trayCenterDot = trayBmp.GetPixel(16, 16);
+
+                if (trayCorner.A != 0 || trayTopGap.A != 0)
+                {
+                    Console.WriteLine("  -> [FAIL] TrayIcon background is not 100% transparent! CornerA=" + trayCorner.A + ", TopGapA=" + trayTopGap.A);
+                    return false;
+                }
+                if (trayCenterDot.A < 235)
+                {
+                    Console.WriteLine("  -> [FAIL] TrayIcon center dot missing! Alpha=" + trayCenterDot.A);
+                    return false;
+                }
+                Console.WriteLine("  Ceramic-White AppIcon & Transparent TrayIcon Verified OK");
+            }
+
+            Console.WriteLine("  -> [PASS] All v1.2.0 Parity Checks Verified!");
+            return true;
         }
     }
 }

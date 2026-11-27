@@ -13,11 +13,20 @@ namespace SpanShot
         private const int HOTKEY_ID_GENERAL = 9001;
 
         private NotifyIcon _trayIcon;
-        private MenuItem _menuKeepAlive;
+        private MenuItem _menuStartCapture;
+        private MenuItem _menuVerticalScroll;
+        private MenuItem _menuHorizontalScroll;
+        private MenuItem _menuWindowShadow;
         private MenuItem _menuQuickCopy;
         private MenuItem _menuAutoSave;
-        private MenuItem _menuOpenSaveDir;
+        private MenuItem _menuSetDir;
+        private MenuItem _menuKeepAlive;
         private MenuItem _menuAutoStart;
+        private MenuItem _menuLanguageRoot;
+        private MenuItem[] _menuLanguageItems;
+        private MenuItem _menuCheckUpdate;
+        private MenuItem _menuShowMain;
+        private MenuItem _menuQuitApp;
 
         private enum NoticeClickAction
         {
@@ -30,11 +39,20 @@ namespace SpanShot
         private bool _startHidden;
         private bool _isCapturing;
         private bool _captureWasNormalVisible;
+
         private bool _keepInBackground = true;
+        private bool _windowShadowCapture = true;
         private bool _quickCopyOnly = false;
         private bool _autoSave = false;
         private string _autoSaveDir = string.Empty;
         private bool _autoStart = false;
+        private uint _hotkeyModifiers = NativeMethods.MOD_ALT;
+        private uint _hotkeyVk = NativeMethods.VK_A;
+        private string _hotkeyDisplay = "Alt + A";
+
+        private bool _isRecordingHotkey = false;
+        private bool _isLanguageMenuOpen = false;
+
         private bool _checkingUpdate = false;
         private bool _pullingUpdate = false;
         private int _pullProgressPct = 0;
@@ -49,50 +67,87 @@ namespace SpanShot
         private Point _dragStartPt;
         private Point _mousePos = new Point(-1, -1);
 
-        private Rectangle _headerRect;
+        // Layout rectangles
+        private Rectangle _headerFullRect;
+        private Rectangle _headerDragRect;
+        private Rectangle _btnLangRect;
         private Rectangle _btnMinRect;
         private Rectangle _btnCloseRect;
+        private Rectangle _langPopupRect;
+
         private Rectangle _btnCaptureRect;
-        private Rectangle _chkKeepAliveRect;
-        private Rectangle _chkAutoStartRect;
+        private Rectangle _btnHotkeyBadgeRect;
+
+        private Rectangle _lblCaptureSectionRect;
+        private Rectangle _captureCardRect;
+        private Rectangle _chkWindowShadowRect;
         private Rectangle _chkQuickCopyRect;
         private Rectangle _chkAutoSaveRect;
-        private Rectangle _chkAutoSaveTitleRect;
         private Rectangle _lblAutoSavePathRect;
         private Rectangle _btnOpenDirRect;
         private Rectangle _btnChooseDirRect;
+
+        private Rectangle _lblSystemSectionRect;
+        private Rectangle _systemCardRect;
+        private Rectangle _chkKeepAliveRect;
+        private Rectangle _chkAutoStartRect;
+
         private Rectangle _bottomStatusRowRect;
         private Rectangle _lnkUpdateRect;
         private Rectangle _lnkPullUpdateRect;
         private Rectangle _lnkDismissUpdateRect;
 
+        // Cached DPI-scaled fonts
         private Font _brandFont;
         private Font _actionFont;
         private Font _hotkeyFont;
+        private Font _hotkeyRecFont;
+        private Font _sectionFont;
         private Font _optionFont;
+        private Font _hintFont;
         private Font _subNoteFont;
         private Font _dirBtnFont;
+        private Font _langItemFont;
+        private Font _langItemBoldFont;
+
         private float? _cachedPathOpticalDy;
         private float _cachedCjkCenterRelDy;
+        private AppLanguage? _cachedOpticalLang;
 
         public MainForm(bool startInTray = false)
         {
             UiTheme.RefreshSystemTheme();
             _startHidden = startInTray;
-            AppSettings.LoadPreferences(out _keepInBackground, out _quickCopyOnly, out _autoSave, out _autoSaveDir);
+
+            UserPreferences prefs = AppSettings.LoadAllPreferences();
+            _keepInBackground = prefs.KeepInBackground;
+            _windowShadowCapture = prefs.WindowShadowCapture;
+            _quickCopyOnly = prefs.QuickCopyOnly;
+            _autoSave = prefs.AutoSave;
+            _autoSaveDir = prefs.AutoSaveDir;
+            _hotkeyModifiers = prefs.HotkeyModifiers;
+            _hotkeyVk = prefs.HotkeyVk;
+            _hotkeyDisplay = prefs.HotkeyDisplay;
             _autoStart = AppSettings.IsAutoStartEnabled();
 
-            _brandFont = UiTheme.FontPx(15, true);
-            _actionFont = UiTheme.FontPx(15, true);
-            _hotkeyFont = UiTheme.FontPx(12, false);
-            _optionFont = UiTheme.FontPx(13, false);
-            _subNoteFont = UiTheme.FontPx(11, false);
-            _dirBtnFont = UiTheme.FontPx(11, false);
+            _brandFont = UiTheme.FontPx(13.5f, true);
+            _actionFont = UiTheme.FontPx(15f, true);
+            _hotkeyFont = UiTheme.FontPx(11.5f, false);
+            _hotkeyRecFont = UiTheme.FontPx(11f, true);
+            _sectionFont = UiTheme.FontPx(11.5f, true);
+            _optionFont = UiTheme.FontPx(13f, false);
+            _hintFont = UiTheme.FontPx(11.2f, false);
+            _subNoteFont = UiTheme.FontPx(11f, false);
+            _dirBtnFont = UiTheme.FontPx(11f, false);
+            _langItemFont = UiTheme.FontPx(12.5f, false);
+            _langItemBoldFont = UiTheme.FontPx(12.5f, true);
 
+            AutoScaleMode = AutoScaleMode.None;
             Text = "SpanShot";
             Icon = AppIcon.GetWindowIcon();
             FormBorderStyle = FormBorderStyle.None;
-            Size = new Size(UiTheme.S(318), UiTheme.S(310));
+            Size = new Size(UiTheme.S(376), UiTheme.S(402));
+            KeyPreview = true;
 
             StartPosition = FormStartPosition.Manual;
             Rectangle workArea = Screen.PrimaryScreen.WorkingArea;
@@ -106,9 +161,9 @@ namespace SpanShot
             DoubleBuffered = true;
 
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
-            Region = new Region(UiTheme.CreateRoundedRectPath(new Rectangle(0, 0, Width, Height), UiTheme.S(10)));
+            Region = new Region(UiTheme.CreateRoundedRectPath(new Rectangle(0, 0, Width, Height), UiTheme.S(12)));
 
-            _noticeTimer = new System.Windows.Forms.Timer { Interval = 2400 };
+            _noticeTimer = new System.Windows.Forms.Timer { Interval = 2600 };
             _noticeTimer.Tick += (s, e) =>
             {
                 _noticeTimer.Stop();
@@ -138,30 +193,57 @@ namespace SpanShot
 
         private void ComputeLayout()
         {
-            int pad = UiTheme.S(16);
-            int fullW = Width - pad * 2;
-            int btnH = UiTheme.S(46);
+            int padX = UiTheme.S(19);
+            int fullW = Width - padX * 2;
+            int innerX = padX + UiTheme.S(14);
+            int innerW = fullW - UiTheme.S(28);
 
-            _headerRect = new Rectangle(0, 0, Width - UiTheme.S(72), UiTheme.S(44));
-            _btnMinRect = new Rectangle(Width - UiTheme.S(66), UiTheme.S(10), UiTheme.S(26), UiTheme.S(24));
-            _btnCloseRect = new Rectangle(Width - UiTheme.S(36), UiTheme.S(10), UiTheme.S(26), UiTheme.S(24));
+            // 1. Spacious 52px header: left Globe button, centered "SpanShot" title, right Minimize / Close buttons
+            int hdrH = UiTheme.S(52);
+            int btnSz = UiTheme.S(26);
+            int btnY = (hdrH - btnSz) / 2;
+            int btnGap = UiTheme.S(4);
 
-            _btnCaptureRect = new Rectangle(pad, UiTheme.S(48), fullW, btnH);
-            _chkKeepAliveRect = new Rectangle(pad, UiTheme.S(106), fullW, UiTheme.S(26));
-            _chkAutoStartRect = new Rectangle(pad, UiTheme.S(136), fullW, UiTheme.S(26));
-            _chkQuickCopyRect = new Rectangle(pad, UiTheme.S(166), fullW, UiTheme.S(44));
+            _headerFullRect = new Rectangle(0, 0, Width, hdrH);
+            _btnLangRect = new Rectangle(padX, btnY, btnSz, btnSz);
+            _btnCloseRect = new Rectangle(Width - padX - btnSz, btnY, btnSz, btnSz);
+            _btnMinRect = new Rectangle(_btnCloseRect.Left - btnGap - btnSz, btnY, btnSz, btnSz);
+            int dragLeft = _btnLangRect.Right + UiTheme.S(4);
+            int dragRight = _btnMinRect.Left - UiTheme.S(4);
+            _headerDragRect = new Rectangle(dragLeft, 0, Math.Max(0, dragRight - dragLeft), hdrH);
 
-            int dirBtnW = UiTheme.S(64);
-            int dirBtnGap = UiTheme.S(6);
-            _btnChooseDirRect = new Rectangle(Width - pad - dirBtnW, UiTheme.S(217), dirBtnW, UiTheme.S(22));
-            _btnOpenDirRect = new Rectangle(_btnChooseDirRect.X - dirBtnGap - dirBtnW, UiTheme.S(217), dirBtnW, UiTheme.S(22));
-            _chkAutoSaveRect = new Rectangle(pad, UiTheme.S(216), fullW, UiTheme.S(50));
-            _chkAutoSaveTitleRect = new Rectangle(pad, UiTheme.S(216), _btnOpenDirRect.X - pad - UiTheme.S(4), UiTheme.S(24));
-            _lblAutoSavePathRect = new Rectangle(pad + UiTheme.S(24), UiTheme.S(246), fullW - UiTheme.S(24), UiTheme.S(20));
+            int popupW = UiTheme.S(152);
+            int popupRowH = UiTheme.S(28);
+            int popupH = AppLanguageExtensions.AllLanguages.Length * popupRowH + UiTheme.S(12);
+            _langPopupRect = new Rectangle(padX, UiTheme.S(44), popupW, popupH);
 
-            _bottomStatusRowRect = new Rectangle(pad, UiTheme.S(276), fullW, UiTheme.S(22));
-            int hitW = UiTheme.S(76);
-            _lnkUpdateRect = new Rectangle((Width - hitW) / 2, UiTheme.S(276), hitW, UiTheme.S(22));
+            // 2. Primary Capture Action Button (y = 52, height = 44)
+            _btnCaptureRect = new Rectangle(padX, UiTheme.S(52), fullW, UiTheme.S(44));
+            int badgeW = UiTheme.S(76);
+            int badgeH = UiTheme.S(26);
+            _btnHotkeyBadgeRect = new Rectangle(
+                _btnCaptureRect.Right - UiTheme.S(12) - badgeW,
+                _btnCaptureRect.Y + (_btnCaptureRect.Height - badgeH) / 2,
+                badgeW,
+                badgeH);
+
+            // 3. Group 1: 「截图与保存」 (Capture & Save)
+            _lblCaptureSectionRect = new Rectangle(padX + UiTheme.S(4), UiTheme.S(106), fullW - UiTheme.S(8), UiTheme.S(18));
+            _captureCardRect = new Rectangle(padX, UiTheme.S(126), fullW, UiTheme.S(132));
+            _chkWindowShadowRect = new Rectangle(innerX, UiTheme.S(126), innerW, UiTheme.S(36));
+            _chkQuickCopyRect = new Rectangle(innerX, UiTheme.S(162), innerW, UiTheme.S(36));
+            _chkAutoSaveRect = new Rectangle(innerX, UiTheme.S(198), innerW, UiTheme.S(60));
+            _lblAutoSavePathRect = new Rectangle(innerX, UiTheme.S(232), innerW, UiTheme.S(20));
+
+            // 4. Group 2: 「系统与后台」 (System & Background — clean 2 rows without right hints)
+            _lblSystemSectionRect = new Rectangle(padX + UiTheme.S(4), UiTheme.S(268), fullW - UiTheme.S(8), UiTheme.S(18));
+            _systemCardRect = new Rectangle(padX, UiTheme.S(288), fullW, UiTheme.S(72));
+            _chkKeepAliveRect = new Rectangle(innerX, UiTheme.S(288), innerW, UiTheme.S(36));
+            _chkAutoStartRect = new Rectangle(innerX, UiTheme.S(324), innerW, UiTheme.S(36));
+
+            // 5. Bottom Status & Update Row (strictly inside window bounds)
+            _bottomStatusRowRect = new Rectangle(padX, UiTheme.S(368), fullW, UiTheme.S(24));
+            _lnkUpdateRect = Rectangle.Empty;
             _lnkPullUpdateRect = Rectangle.Empty;
             _lnkDismissUpdateRect = Rectangle.Empty;
         }
@@ -169,49 +251,68 @@ namespace SpanShot
         private void InitializeTrayIcon()
         {
             ContextMenu trayMenu = new ContextMenu();
-            trayMenu.MenuItems.Add("截图 (Alt+A)", (s, e) => TriggerCaptureFromMenu());
-            trayMenu.MenuItems.Add("-");
-            trayMenu.MenuItems.Add("显示主窗口", (s, e) => RestoreFromTray());
-            trayMenu.MenuItems.Add("-");
 
-            _menuKeepAlive = new MenuItem("常驻后台", (s, e) => ToggleKeepInBackground());
-            _menuQuickCopy = new MenuItem("快捷截图", (s, e) => ToggleQuickCopy());
-            _menuAutoSave = new MenuItem("自动保存", (s, e) => ToggleAutoSave());
-            MenuItem menuSetDir = new MenuItem("指定自动保存目录...", (s, e) => ChooseAutoSaveDirectory(false));
-            _menuOpenSaveDir = new MenuItem("打开自动保存目录", (s, e) => OpenAutoSaveDirectory());
-            _menuAutoStart = new MenuItem("开机自启", (s, e) => ToggleAutoStart());
+            _menuStartCapture = new MenuItem(L10n.MenuStartCapture(_hotkeyDisplay), (s, e) => TriggerCaptureFromMenu(CaptureActionMode.None));
+            _menuVerticalScroll = new MenuItem(L10n.MenuVerticalScroll, (s, e) => TriggerCaptureFromMenu(CaptureActionMode.VerticalScroll));
+            _menuHorizontalScroll = new MenuItem(L10n.MenuHorizontalScroll, (s, e) => TriggerCaptureFromMenu(CaptureActionMode.HorizontalScroll));
 
-            trayMenu.MenuItems.Add(_menuKeepAlive);
-            trayMenu.MenuItems.Add(_menuQuickCopy);
-            trayMenu.MenuItems.Add(_menuAutoSave);
-            trayMenu.MenuItems.Add(menuSetDir);
-            trayMenu.MenuItems.Add(_menuOpenSaveDir);
-            trayMenu.MenuItems.Add(_menuAutoStart);
-            trayMenu.MenuItems.Add("-");
-            trayMenu.MenuItems.Add("检查更新...", (s, e) =>
+            _menuWindowShadow = new MenuItem(L10n.MenuWindowShadow, (s, e) => ToggleWindowShadow());
+            _menuQuickCopy = new MenuItem(L10n.MenuQuickCopy, (s, e) => ToggleQuickCopy());
+            _menuAutoSave = new MenuItem(L10n.MenuAutoSave, (s, e) => ToggleAutoSave());
+            _menuSetDir = new MenuItem(L10n.MenuPickAutoSaveDir, (s, e) => ChooseAutoSaveDirectory(false));
+
+            _menuKeepAlive = new MenuItem(L10n.MenuKeepAlive, (s, e) => ToggleKeepInBackground());
+            _menuAutoStart = new MenuItem(L10n.MenuAutoStart, (s, e) => ToggleAutoStart());
+
+            _menuLanguageRoot = new MenuItem(L10n.MenuLanguage);
+            AppLanguage[] allLangs = AppLanguageExtensions.AllLanguages;
+            _menuLanguageItems = new MenuItem[allLangs.Length];
+            for (int i = 0; i < allLangs.Length; i++)
+            {
+                AppLanguage capturedLang = allLangs[i];
+                MenuItem langItem = new MenuItem(capturedLang.GetDisplayName(), (s, e) => SwitchLanguage(capturedLang));
+                _menuLanguageItems[i] = langItem;
+                _menuLanguageRoot.MenuItems.Add(langItem);
+            }
+
+            _menuCheckUpdate = new MenuItem(L10n.MenuCheckUpdate, (s, e) =>
             {
                 RestoreFromTray();
                 TriggerUpdateAction();
             });
-            trayMenu.MenuItems.Add("彻底退出", (s, e) => ExitApplication());
+            _menuShowMain = new MenuItem(L10n.MenuShowMain, (s, e) => RestoreFromTray());
+            _menuQuitApp = new MenuItem(L10n.MenuQuitApp, (s, e) => ExitApplication());
+
+            trayMenu.MenuItems.Add(_menuStartCapture);
+            trayMenu.MenuItems.Add(_menuVerticalScroll);
+            trayMenu.MenuItems.Add(_menuHorizontalScroll);
+            trayMenu.MenuItems.Add("-");
+            trayMenu.MenuItems.Add(_menuWindowShadow);
+            trayMenu.MenuItems.Add(_menuQuickCopy);
+            trayMenu.MenuItems.Add(_menuAutoSave);
+            trayMenu.MenuItems.Add(_menuSetDir);
+            trayMenu.MenuItems.Add("-");
+            trayMenu.MenuItems.Add(_menuKeepAlive);
+            trayMenu.MenuItems.Add(_menuAutoStart);
+            trayMenu.MenuItems.Add(_menuLanguageRoot);
+            trayMenu.MenuItems.Add("-");
+            trayMenu.MenuItems.Add(_menuCheckUpdate);
+            trayMenu.MenuItems.Add(_menuShowMain);
+            trayMenu.MenuItems.Add(_menuQuitApp);
 
             trayMenu.Popup += (s, e) =>
             {
                 _autoStart = AppSettings.IsAutoStartEnabled();
-                _menuKeepAlive.Checked = _keepInBackground;
-                _menuQuickCopy.Checked = _quickCopyOnly;
-                _menuAutoSave.Checked = _autoSave;
-                _menuOpenSaveDir.Enabled = !string.IsNullOrEmpty(_autoSaveDir) && Directory.Exists(_autoSaveDir);
-                _menuAutoStart.Checked = _autoStart;
+                RefreshTrayTextsAndChecks();
             };
 
             _trayIcon = new NotifyIcon
             {
-                Text = "SpanShot - 截图与长截图 (Alt+A)",
                 Icon = AppIcon.GetTrayIcon(),
                 ContextMenu = trayMenu,
                 Visible = true
             };
+            SetTrayTooltipSafe(L10n.StatusTooltip(_hotkeyDisplay));
 
             _trayIcon.MouseClick += (s, e) =>
             {
@@ -223,14 +324,74 @@ namespace SpanShot
             _trayIcon.DoubleClick += (s, e) => RestoreFromTray();
         }
 
-        private void TriggerCaptureFromMenu()
+        private void SetTrayTooltipSafe(string text)
+        {
+            if (_trayIcon == null) return;
+            string safe = text ?? "SpanShot";
+            if (safe.Length >= 63)
+            {
+                safe = safe.Substring(0, 62);
+            }
+            try { _trayIcon.Text = safe; } catch { }
+        }
+
+        private void RefreshTrayTextsAndChecks()
+        {
+            if (_menuStartCapture == null) return;
+            _menuStartCapture.Text = L10n.MenuStartCapture(_hotkeyDisplay);
+            _menuVerticalScroll.Text = L10n.MenuVerticalScroll;
+            _menuHorizontalScroll.Text = L10n.MenuHorizontalScroll;
+            _menuWindowShadow.Text = L10n.MenuWindowShadow;
+            _menuWindowShadow.Checked = _windowShadowCapture;
+            _menuQuickCopy.Text = L10n.MenuQuickCopy;
+            _menuQuickCopy.Checked = _quickCopyOnly;
+            _menuAutoSave.Text = L10n.MenuAutoSave;
+            _menuAutoSave.Checked = _autoSave;
+            _menuSetDir.Text = L10n.MenuPickAutoSaveDir;
+            _menuKeepAlive.Text = L10n.MenuKeepAlive;
+            _menuKeepAlive.Checked = _keepInBackground;
+            _menuAutoStart.Text = L10n.MenuAutoStart;
+            _menuAutoStart.Checked = _autoStart;
+            _menuLanguageRoot.Text = L10n.MenuLanguage;
+
+            AppLanguage[] allLangs = AppLanguageExtensions.AllLanguages;
+            for (int i = 0; i < allLangs.Length && i < _menuLanguageItems.Length; i++)
+            {
+                _menuLanguageItems[i].Checked = (allLangs[i] == L10n.Current);
+            }
+
+            _menuCheckUpdate.Text = L10n.MenuCheckUpdate;
+            _menuShowMain.Text = L10n.MenuShowMain;
+            _menuQuitApp.Text = L10n.MenuQuitApp;
+            SetTrayTooltipSafe(L10n.StatusTooltip(_hotkeyDisplay));
+        }
+
+        public void SwitchLanguage(AppLanguage lang)
+        {
+            _isLanguageMenuOpen = false;
+            if (L10n.Current == lang)
+            {
+                Invalidate();
+                return;
+            }
+
+            L10n.SetLanguage(lang, true);
+            _cachedPathOpticalDy = null;
+            _cachedOpticalLang = null;
+            SaveCurrentPreferences();
+            RefreshTrayTextsAndChecks();
+            ShowInlineNotice(L10n.LanguageSwitchedNotice(lang), UiTheme.WeChatGreen);
+            Invalidate();
+        }
+
+        private void TriggerCaptureFromMenu(CaptureActionMode presetMode)
         {
             System.Windows.Forms.Timer delayTimer = new System.Windows.Forms.Timer { Interval = 110 };
             delayTimer.Tick += (s, e) =>
             {
                 delayTimer.Stop();
                 delayTimer.Dispose();
-                StartCaptureFlow();
+                StartCaptureFlow(presetMode);
             };
             delayTimer.Start();
         }
@@ -238,10 +399,12 @@ namespace SpanShot
         public void HideToTray()
         {
             _draggingWindow = false;
+            _isLanguageMenuOpen = false;
+            _isRecordingHotkey = false;
             Hide();
         }
 
-        public void ShowInlineNotice(string message, Color accent, int durationMs = 2400)
+        public void ShowInlineNotice(string message, Color accent, int durationMs = 2600)
         {
             ShowInlineNoticeCore(message, accent, durationMs, NoticeClickAction.None);
         }
@@ -317,13 +480,36 @@ namespace SpanShot
 
         private void SaveCurrentPreferences()
         {
-            AppSettings.SavePreferences(_keepInBackground, _quickCopyOnly, _autoSave, _autoSaveDir);
+            UserPreferences prefs = new UserPreferences
+            {
+                KeepInBackground = _keepInBackground,
+                WindowShadowCapture = _windowShadowCapture,
+                QuickCopyOnly = _quickCopyOnly,
+                AutoSave = _autoSave,
+                AutoSaveDir = _autoSaveDir,
+                Language = L10n.Current,
+                HotkeyModifiers = _hotkeyModifiers,
+                HotkeyVk = _hotkeyVk,
+                HotkeyDisplay = _hotkeyDisplay
+            };
+            AppSettings.SaveAllPreferences(prefs);
+        }
+
+        private void ToggleWindowShadow()
+        {
+            _windowShadowCapture = !_windowShadowCapture;
+            SaveCurrentPreferences();
+            RefreshTrayTextsAndChecks();
+            ShowInlineNotice(L10n.WindowShadowNotice(_windowShadowCapture), UiTheme.WeChatGreen);
+            Invalidate();
         }
 
         private void ToggleKeepInBackground()
         {
             _keepInBackground = !_keepInBackground;
             SaveCurrentPreferences();
+            RefreshTrayTextsAndChecks();
+            ShowInlineNotice(L10n.KeepAliveNotice(_keepInBackground), UiTheme.WeChatGreen);
             Invalidate();
         }
 
@@ -331,6 +517,8 @@ namespace SpanShot
         {
             _quickCopyOnly = !_quickCopyOnly;
             SaveCurrentPreferences();
+            RefreshTrayTextsAndChecks();
+            ShowInlineNotice(L10n.QuickCopyNotice(_quickCopyOnly), UiTheme.WeChatGreen);
             Invalidate();
         }
 
@@ -340,11 +528,12 @@ namespace SpanShot
             {
                 _autoSave = false;
                 SaveCurrentPreferences();
+                RefreshTrayTextsAndChecks();
+                ShowInlineNotice(L10n.AutoSaveDisabledNotice, UiTheme.WeChatGreen);
                 Invalidate();
                 return;
             }
 
-            // Before enabling auto-save, ensure a folder has been selected AND is writable
             if (!string.IsNullOrEmpty(_autoSaveDir))
             {
                 string errorMsg;
@@ -352,37 +541,33 @@ namespace SpanShot
                 {
                     _autoSave = true;
                     SaveCurrentPreferences();
-                    ShowInlineNotice("已开启自动保存", UiTheme.WeChatGreen);
+                    RefreshTrayTextsAndChecks();
+                    ShowInlineNotice(L10n.AutoSaveEnabledNotice, UiTheme.WeChatGreen);
                     Invalidate();
                     return;
                 }
                 else
                 {
-                    ShowInlineNotice("目录不可写，请重新选择文件夹", UiTheme.AccentOrange);
+                    ShowInlineNotice(L10n.SaveDirInvalidNotice, UiTheme.AccentOrange);
                     ChooseAutoSaveDirectory(true);
                     return;
                 }
             }
 
-            // No folder configured yet: prompt user to select a writable folder before turning on
             ChooseAutoSaveDirectory(true);
         }
 
         private bool ChooseAutoSaveDirectory(bool enableAfterValidSelection)
         {
             IntPtr owner = (Visible && IsHandleCreated) ? Handle : IntPtr.Zero;
-            string dialogTitle = enableAfterValidSelection
-                ? "开启自动保存前，请选择可写入的保存文件夹"
-                : "选择截图自动保存文件夹";
-
-            string chosen = AppSettings.PickFolderDialog(owner, _autoSaveDir, dialogTitle);
+            string chosen = AppSettings.PickFolderDialog(owner, _autoSaveDir, L10n.FolderPickerTitle);
             if (string.IsNullOrEmpty(chosen))
             {
                 if (enableAfterValidSelection)
                 {
                     _autoSave = false;
                     SaveCurrentPreferences();
-                    ShowInlineNotice("未选择文件夹，自动保存未开启", UiTheme.AccentOrange);
+                    RefreshTrayTextsAndChecks();
                     Invalidate();
                 }
                 return false;
@@ -395,8 +580,9 @@ namespace SpanShot
                 {
                     _autoSave = false;
                     SaveCurrentPreferences();
+                    RefreshTrayTextsAndChecks();
                 }
-                ShowInlineNotice(errorMessage, UiTheme.AccentRed);
+                ShowInlineNotice(errorMessage ?? L10n.ChosenDirNotWritableNotice, UiTheme.AccentRed);
                 Invalidate();
                 return false;
             }
@@ -405,14 +591,15 @@ namespace SpanShot
             if (enableAfterValidSelection)
             {
                 _autoSave = true;
-                ShowInlineNotice("已验证可写并开启自动保存", UiTheme.WeChatGreen);
+                ShowInlineNotice(L10n.AutoSaveEnabledNotice, UiTheme.WeChatGreen);
             }
             else
             {
-                ShowInlineNotice(_autoSave ? "已更新自动保存目录" : "保存目录已就绪，可勾选开启", UiTheme.WeChatGreen);
+                ShowInlineNotice(L10n.SaveDirUpdatedNotice, UiTheme.WeChatGreen);
             }
 
             SaveCurrentPreferences();
+            RefreshTrayTextsAndChecks();
             Invalidate();
             return true;
         }
@@ -421,12 +608,12 @@ namespace SpanShot
         {
             if (string.IsNullOrEmpty(_autoSaveDir))
             {
-                ShowInlineNotice("请先指定自动保存文件夹", UiTheme.AccentOrange);
+                ShowInlineNotice(L10n.DirNotFoundNotice, UiTheme.AccentOrange);
                 return;
             }
             if (!Directory.Exists(_autoSaveDir))
             {
-                ShowInlineNotice("保存目录不存在，请重新选择", UiTheme.AccentRed);
+                ShowInlineNotice(L10n.DirNotFoundNotice, UiTheme.AccentRed);
                 return;
             }
             try
@@ -435,7 +622,7 @@ namespace SpanShot
             }
             catch
             {
-                ShowInlineNotice("无法打开保存文件夹", UiTheme.AccentRed);
+                ShowInlineNotice(L10n.DirNotFoundNotice, UiTheme.AccentRed);
             }
         }
 
@@ -463,7 +650,7 @@ namespace SpanShot
                             if (!ok)
                             {
                                 ShowInlineNoticeCore(
-                                    err ?? "连接 GitHub 失败，点击重试",
+                                    err ?? L10n.UpdateNetworkFailedNotice,
                                     UiTheme.AccentOrange,
                                     0,
                                     NoticeClickAction.RetryCheckUpdate);
@@ -480,7 +667,7 @@ namespace SpanShot
                             {
                                 _availableUpdate = null;
                                 ShowInlineNoticeCore(
-                                    string.Format("当前已是最新版本 (v{0})", UpdateManager.CurrentVersion),
+                                    L10n.AlreadyLatestVersionNotice(UpdateManager.CurrentVersion),
                                     UiTheme.WeChatGreen,
                                     2600,
                                     NoticeClickAction.None);
@@ -546,7 +733,7 @@ namespace SpanShot
                             else
                             {
                                 ShowInlineNoticeCore(
-                                    err ?? "拉取更新失败，点击重试",
+                                    err ?? L10n.UpdateDownloadFailedNotice,
                                     UiTheme.AccentOrange,
                                     0,
                                     permDenied ? NoticeClickAction.OpenReleasesWeb : NoticeClickAction.RetryPullUpdate);
@@ -564,26 +751,139 @@ namespace SpanShot
             if (AppSettings.SetAutoStart(target))
             {
                 _autoStart = target;
-                ShowInlineNotice(_autoStart ? "已开启开机自启（静默驻留托盘）" : "已关闭开机自启", UiTheme.WeChatGreen);
+                RefreshTrayTextsAndChecks();
+                ShowInlineNotice(L10n.AutoStartNotice(_autoStart), UiTheme.WeChatGreen);
             }
             else
             {
                 _autoStart = AppSettings.IsAutoStartEnabled();
-                ShowInlineNotice("设置开机自启失败，请检查权限", UiTheme.AccentRed);
+                RefreshTrayTextsAndChecks();
+                ShowInlineNotice(L10n.AutoStartFailedNotice, UiTheme.AccentRed);
             }
             Invalidate();
+        }
+
+        private bool RegisterCurrentHotkey()
+        {
+            if (!IsHandleCreated) return false;
+            NativeMethods.UnregisterHotKey(Handle, HOTKEY_ID_GENERAL);
+            return NativeMethods.RegisterHotKey(Handle, HOTKEY_ID_GENERAL, _hotkeyModifiers, _hotkeyVk);
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            NativeMethods.RegisterHotKey(Handle, HOTKEY_ID_GENERAL, NativeMethods.MOD_ALT, (uint)Keys.A);
+            RegisterCurrentHotkey();
         }
 
         protected override void OnHandleDestroyed(EventArgs e)
         {
             NativeMethods.UnregisterHotKey(Handle, HOTKEY_ID_GENERAL);
             base.OnHandleDestroyed(e);
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+
+            if (_isLanguageMenuOpen && e.KeyCode == Keys.Escape)
+            {
+                _isLanguageMenuOpen = false;
+                e.Handled = true;
+                Invalidate();
+                return;
+            }
+
+            if (_isRecordingHotkey)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                if (e.KeyCode == Keys.Escape)
+                {
+                    _isRecordingHotkey = false;
+                    Invalidate();
+                    return;
+                }
+
+                if (TryRecordHotkeyFromEvent(e))
+                {
+                    _isRecordingHotkey = false;
+                    Invalidate();
+                }
+                return;
+            }
+
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.Handled = true;
+                StartCaptureFlow(CaptureActionMode.None);
+            }
+        }
+
+        private bool TryRecordHotkeyFromEvent(KeyEventArgs e)
+        {
+            Keys key = e.KeyCode;
+            if (key == Keys.ControlKey || key == Keys.ShiftKey || key == Keys.Menu ||
+                key == Keys.LWin || key == Keys.RWin || key == Keys.None)
+            {
+                return false;
+            }
+
+            uint mods = 0;
+            System.Collections.Generic.List<string> parts = new System.Collections.Generic.List<string>();
+            if (e.Control) { mods |= NativeMethods.MOD_CONTROL; parts.Add("Ctrl"); }
+            if (e.Alt) { mods |= NativeMethods.MOD_ALT; parts.Add("Alt"); }
+            if (e.Shift) { mods |= NativeMethods.MOD_SHIFT; parts.Add("Shift"); }
+
+            bool isFuncKey = (key >= Keys.F1 && key <= Keys.F12);
+            if (mods == 0 && !isFuncKey)
+            {
+                return false;
+            }
+
+            string keyLabel = FormatKeyLabel(key);
+            if (string.IsNullOrEmpty(keyLabel))
+            {
+                return false;
+            }
+            parts.Add(keyLabel);
+            string display = string.Join(" + ", parts.ToArray());
+            uint vk = (uint)key;
+
+            uint prevMods = _hotkeyModifiers;
+            uint prevVk = _hotkeyVk;
+            string prevDisp = _hotkeyDisplay;
+
+            _hotkeyModifiers = mods;
+            _hotkeyVk = vk;
+            _hotkeyDisplay = display;
+
+            if (IsHandleCreated && !RegisterCurrentHotkey())
+            {
+                _hotkeyModifiers = prevMods;
+                _hotkeyVk = prevVk;
+                _hotkeyDisplay = prevDisp;
+                RegisterCurrentHotkey();
+                ShowInlineNotice(L10n.HotkeyConflictNotice(display), UiTheme.AccentRed);
+                return true;
+            }
+
+            SaveCurrentPreferences();
+            RefreshTrayTextsAndChecks();
+            ShowInlineNotice(L10n.HotkeyUpdatedNotice(_hotkeyDisplay), UiTheme.WeChatGreen);
+            return true;
+        }
+
+        private static string FormatKeyLabel(Keys key)
+        {
+            if (key >= Keys.A && key <= Keys.Z) return key.ToString();
+            if (key >= Keys.D0 && key <= Keys.D9) return ((int)(key - Keys.D0)).ToString();
+            if (key >= Keys.F1 && key <= Keys.F12) return key.ToString();
+            if (key == Keys.Space) return "Space";
+            if (key == Keys.Oemtilde) return "`";
+            if (key == Keys.OemMinus) return "-";
+            if (key == Keys.Oemplus) return "=";
+            return null;
         }
 
         protected override void OnResize(EventArgs e)
@@ -617,18 +917,23 @@ namespace SpanShot
                     return;
                 }
             }
-            else if (m.Msg == NativeMethods.WM_HOTKEY && !_isCapturing)
+            else if (m.Msg == NativeMethods.WM_HOTKEY && !_isCapturing && !_isRecordingHotkey)
             {
                 int id = m.WParam.ToInt32();
                 if (id == HOTKEY_ID_GENERAL)
                 {
-                    StartCaptureFlow();
+                    StartCaptureFlow(CaptureActionMode.None);
                     return;
                 }
             }
             else if (m.Msg == NativeMethods.WM_SETTINGCHANGE)
             {
-                if (UiTheme.RefreshSystemTheme())
+                bool themeChanged = UiTheme.RefreshSystemTheme();
+                if (_trayIcon != null)
+                {
+                    _trayIcon.Icon = AppIcon.GetTrayIcon();
+                }
+                if (themeChanged)
                 {
                     BackColor = UiTheme.BgDark;
                     ForeColor = UiTheme.TextPrimary;
@@ -646,9 +951,67 @@ namespace SpanShot
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left) return;
+            if (e.Button != MouseButtons.Left)
+            {
+                if (_isLanguageMenuOpen)
+                {
+                    _isLanguageMenuOpen = false;
+                    Invalidate();
+                }
+                return;
+            }
 
             Point pt = e.Location;
+
+            // 1. Handle open Language Popup menu clicks first
+            if (_isLanguageMenuOpen)
+            {
+                if (_btnLangRect.Contains(pt))
+                {
+                    _isLanguageMenuOpen = false;
+                    Invalidate();
+                    return;
+                }
+                if (_langPopupRect.Contains(pt))
+                {
+                    AppLanguage[] langs = AppLanguageExtensions.AllLanguages;
+                    int rowH = UiTheme.S(28);
+                    int padTop = UiTheme.S(6);
+                    int idx = (pt.Y - (_langPopupRect.Y + padTop)) / rowH;
+                    if (idx >= 0 && idx < langs.Length)
+                    {
+                        Rectangle rowRect = new Rectangle(
+                            _langPopupRect.X + UiTheme.S(6),
+                            _langPopupRect.Y + padTop + idx * rowH,
+                            _langPopupRect.Width - UiTheme.S(12),
+                            rowH);
+                        if (rowRect.Contains(pt))
+                        {
+                            SwitchLanguage(langs[idx]);
+                            return;
+                        }
+                    }
+                    return;
+                }
+
+                // Clicked outside language popup -> dismiss popup
+                _isLanguageMenuOpen = false;
+                Invalidate();
+            }
+
+            if (_isRecordingHotkey && !_btnHotkeyBadgeRect.Contains(pt))
+            {
+                _isRecordingHotkey = false;
+                Invalidate();
+            }
+
+            if (_btnLangRect.Contains(pt))
+            {
+                _isRecordingHotkey = false;
+                _isLanguageMenuOpen = !_isLanguageMenuOpen;
+                Invalidate();
+                return;
+            }
             if (_btnMinRect.Contains(pt))
             {
                 HideToTray();
@@ -666,25 +1029,30 @@ namespace SpanShot
                 }
                 return;
             }
-            if (_headerRect.Contains(pt))
+            if (_headerDragRect.Contains(pt))
             {
                 _draggingWindow = true;
                 _dragStartPt = pt;
                 return;
             }
+
+            if (_btnHotkeyBadgeRect.Contains(pt))
+            {
+                _isRecordingHotkey = !_isRecordingHotkey;
+                Invalidate();
+                return;
+            }
             if (_btnCaptureRect.Contains(pt))
             {
-                StartCaptureFlow();
+                _isRecordingHotkey = false;
+                StartCaptureFlow(CaptureActionMode.None);
                 return;
             }
-            if (_chkKeepAliveRect.Contains(pt))
+
+            // Group 1: Capture & Save
+            if (_chkWindowShadowRect.Contains(pt))
             {
-                ToggleKeepInBackground();
-                return;
-            }
-            if (_chkAutoStartRect.Contains(pt))
-            {
-                ToggleAutoStart();
+                ToggleWindowShadow();
                 return;
             }
             if (_chkQuickCopyRect.Contains(pt))
@@ -692,7 +1060,7 @@ namespace SpanShot
                 ToggleQuickCopy();
                 return;
             }
-            // Check directory action buttons & clickable path BEFORE the row checkbox toggle
+
             bool hasDir = !string.IsNullOrEmpty(_autoSaveDir);
             if (_btnChooseDirRect.Contains(pt))
             {
@@ -709,11 +1077,24 @@ namespace SpanShot
                 OpenAutoSaveDirectory();
                 return;
             }
-            if (_chkAutoSaveRect.Contains(pt))
+            if (_chkAutoSaveRect.Contains(pt) && pt.Y <= _chkAutoSaveRect.Y + UiTheme.S(34))
             {
                 ToggleAutoSave();
                 return;
             }
+
+            // Group 2: System & Background
+            if (_chkKeepAliveRect.Contains(pt))
+            {
+                ToggleKeepInBackground();
+                return;
+            }
+            if (_chkAutoStartRect.Contains(pt))
+            {
+                ToggleAutoStart();
+                return;
+            }
+
             if (HandleBottomStatusMouseDown(pt))
             {
                 return;
@@ -800,16 +1181,28 @@ namespace SpanShot
                 return;
             }
 
+            if (_isLanguageMenuOpen)
+            {
+                bool inMenu = _langPopupRect.Contains(e.Location) || _btnLangRect.Contains(e.Location);
+                Cursor = inMenu ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+                return;
+            }
+
             bool hasDir = !string.IsNullOrEmpty(_autoSaveDir);
-            bool clickable = _btnMinRect.Contains(e.Location) ||
+            bool inAutoSaveTop = _chkAutoSaveRect.Contains(e.Location) && e.Location.Y <= _chkAutoSaveRect.Y + UiTheme.S(34);
+            bool clickable = _btnLangRect.Contains(e.Location) ||
+                             _btnMinRect.Contains(e.Location) ||
                              _btnCloseRect.Contains(e.Location) ||
                              _btnCaptureRect.Contains(e.Location) ||
-                             _chkKeepAliveRect.Contains(e.Location) ||
-                             _chkAutoStartRect.Contains(e.Location) ||
+                             _chkWindowShadowRect.Contains(e.Location) ||
                              _chkQuickCopyRect.Contains(e.Location) ||
                              _btnChooseDirRect.Contains(e.Location) ||
                              (hasDir && _btnOpenDirRect.Contains(e.Location)) ||
-                             _chkAutoSaveRect.Contains(e.Location) ||
+                             (hasDir && _lblAutoSavePathRect.Contains(e.Location)) ||
+                             inAutoSaveTop ||
+                             _chkKeepAliveRect.Contains(e.Location) ||
+                             _chkAutoStartRect.Contains(e.Location) ||
                              IsBottomStatusClickableAt(e.Location);
 
             Cursor = clickable ? Cursors.Hand : Cursors.Default;
@@ -833,40 +1226,44 @@ namespace SpanShot
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
             Rectangle outer = new Rectangle(0, 0, Width - 1, Height - 1);
             using (SolidBrush bg = new SolidBrush(UiTheme.BgDark))
             using (Pen border = new Pen(UiTheme.BorderSubtle, 1f))
             {
-                UiTheme.FillRoundedRect(g, bg, outer, UiTheme.S(10));
-                UiTheme.DrawRoundedRect(g, border, outer, UiTheme.S(10));
+                UiTheme.FillRoundedRect(g, bg, outer, UiTheme.S(12));
+                UiTheme.DrawRoundedRect(g, border, outer, UiTheme.S(12));
             }
 
-            // Header custom scissors logo + brand title
-            int iconSz = UiTheme.S(20);
-            Bitmap logoBmp = AppIcon.GetHeaderBitmap(iconSz);
-            if (logoBmp != null)
+            // 1. Spacious 52px header: Centered "SpanShot" title (NO small app icon) + right [Globe] [Min] [Close]
+            using (StringFormat sfCenter = new StringFormat
             {
-                InterpolationMode prevInterp = g.InterpolationMode;
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.DrawImage(logoBmp, new Rectangle(UiTheme.S(16), UiTheme.S(12), iconSz, iconSz));
-                g.InterpolationMode = prevInterp;
-            }
-
-            using (StringFormat sfLeft = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center })
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap
+            })
             using (SolidBrush brandBrush = new SolidBrush(UiTheme.TextPrimary))
             {
-                g.DrawString("SpanShot", _brandFont, brandBrush,
-                    new Rectangle(UiTheme.S(42), UiTheme.S(6), UiTheme.S(150), UiTheme.S(32)), sfLeft);
+                g.DrawString("SpanShot", _brandFont, brandBrush, _headerFullRect, sfCenter);
             }
 
-            // Header Minimize-to-Tray button (—)
-            bool minHover = _btnMinRect.Contains(_mousePos);
+            bool langHover = _btnLangRect.Contains(_mousePos) || _isLanguageMenuOpen;
+            if (langHover)
+            {
+                using (SolidBrush lb = new SolidBrush(UiTheme.BgCardHover))
+                {
+                    UiTheme.FillRoundedRect(g, lb, _btnLangRect, UiTheme.S(6));
+                }
+            }
+            UiTheme.DrawIconGlobe(g, _btnLangRect, langHover ? UiTheme.TextPrimary : UiTheme.TextSecondary);
+
+            bool minHover = !_isLanguageMenuOpen && _btnMinRect.Contains(_mousePos);
             if (minHover)
             {
                 using (SolidBrush hb = new SolidBrush(UiTheme.BgCardHover))
                 {
-                    UiTheme.FillRoundedRect(g, hb, _btnMinRect, UiTheme.S(4));
+                    UiTheme.FillRoundedRect(g, hb, _btnMinRect, UiTheme.S(6));
                 }
             }
             using (Pen minPen = new Pen(minHover ? UiTheme.TextPrimary : UiTheme.TextSecondary, Math.Max(1.6f, 1.6f * UiTheme.DpiScale))
@@ -881,13 +1278,12 @@ namespace SpanShot
                 g.DrawLine(minPen, mx - halfW, my, mx + halfW, my);
             }
 
-            // Header Close button (✕)
-            bool closeHover = _btnCloseRect.Contains(_mousePos);
+            bool closeHover = !_isLanguageMenuOpen && _btnCloseRect.Contains(_mousePos);
             if (closeHover)
             {
                 using (SolidBrush cb = new SolidBrush(UiTheme.AccentRed))
                 {
-                    UiTheme.FillRoundedRect(g, cb, _btnCloseRect, UiTheme.S(4));
+                    UiTheme.FillRoundedRect(g, cb, _btnCloseRect, UiTheme.S(6));
                 }
             }
             using (Pen closePen = new Pen(closeHover ? Color.White : UiTheme.TextSecondary, Math.Max(1.6f, 1.6f * UiTheme.DpiScale))
@@ -903,39 +1299,172 @@ namespace SpanShot
                 g.DrawLine(closePen, cx + r, cy - r, cx - r, cy + r);
             }
 
-            DrawCaptureButton(g, _btnCaptureRect, "截图", "Alt + A", _btnCaptureRect.Contains(_mousePos));
-            DrawCheckboxOption(g, _chkKeepAliveRect, "常驻后台（最小化到托盘）", null, _keepInBackground, _chkKeepAliveRect.Contains(_mousePos), false, false, UiTheme.S(23));
-            DrawCheckboxOption(g, _chkAutoStartRect, "开机自启", null, _autoStart, _chkAutoStartRect.Contains(_mousePos), false, false, UiTheme.S(23));
-            DrawCheckboxOption(g, _chkQuickCopyRect, "快捷截图", "完成后直接复制到剪贴板，不打开预览窗", _quickCopyOnly, _chkQuickCopyRect.Contains(_mousePos), false, false, UiTheme.S(23));
+            // 2. Primary Capture Action Button + Interactive Hotkey Recorder Badge
+            bool interactable = !_isLanguageMenuOpen;
+            string hkText = _isRecordingHotkey ? L10n.PressKeysPrompt : _hotkeyDisplay;
+            Font hkFont = _isRecordingHotkey ? _hotkeyRecFont : _hotkeyFont;
+            int badgeTextW = (int)Math.Ceiling(g.MeasureString(hkText, hkFont).Width);
+            int badgeW = Math.Max(UiTheme.S(72), Math.Min(UiTheme.S(136), badgeTextW + UiTheme.S(18)));
+            int badgeH = UiTheme.S(26);
+            _btnHotkeyBadgeRect = new Rectangle(
+                _btnCaptureRect.Right - UiTheme.S(12) - badgeW,
+                _btnCaptureRect.Y + (_btnCaptureRect.Height - badgeH) / 2,
+                badgeW,
+                badgeH);
 
-            // Auto-save option + Open Folder / Choose Folder buttons + clickable folder path
-            bool hasSaveDir = !string.IsNullOrEmpty(_autoSaveDir);
-            bool chooseBtnHover = _btnChooseDirRect.Contains(_mousePos);
-            bool openBtnHover = hasSaveDir && _btnOpenDirRect.Contains(_mousePos);
-            bool pathLinkHover = hasSaveDir && !chooseBtnHover && !openBtnHover && _lblAutoSavePathRect.Contains(_mousePos);
-            bool autoSaveRowHover = !chooseBtnHover && !openBtnHover && !pathLinkHover && _chkAutoSaveRect.Contains(_mousePos);
+            bool badgeHover = interactable && _btnHotkeyBadgeRect.Contains(_mousePos);
+            bool captureHover = interactable && _btnCaptureRect.Contains(_mousePos) && !badgeHover;
+            DrawCaptureButton(g, _btnCaptureRect, _btnHotkeyBadgeRect, L10n.StartCapture, hkText, captureHover, badgeHover, _isRecordingHotkey);
 
-            string autoSaveSubNote = hasSaveDir
-                ? null
-                : "未指定目录，开启前需先选择可写文件夹";
+            // 3. Group 1: 「截图与保存」
+            DrawSectionHeader(g, _lblCaptureSectionRect, L10n.SectionCaptureAndSave);
+            DrawCardSurface(g, _captureCardRect);
 
-            DrawCheckboxOption(g, _chkAutoSaveRect, "自动保存", autoSaveSubNote, _autoSave, autoSaveRowHover, false, false, UiTheme.S(30));
-            if (hasSaveDir)
+            DrawToggleRow(
+                g,
+                _chkWindowShadowRect,
+                L10n.WindowShadowLabel,
+                L10n.WindowShadowHint,
+                _windowShadowCapture,
+                interactable && _chkWindowShadowRect.Contains(_mousePos));
+
+            DrawCardDivider(g, _captureCardRect, _chkQuickCopyRect.Top);
+
+            DrawToggleRow(
+                g,
+                _chkQuickCopyRect,
+                L10n.QuickCopyLabel,
+                L10n.QuickCopyHint,
+                _quickCopyOnly,
+                interactable && _chkQuickCopyRect.Contains(_mousePos));
+
+            DrawCardDivider(g, _captureCardRect, _chkAutoSaveRect.Top);
+
+            DrawAutoSaveRow(g, interactable);
+
+            // 4. Group 2: 「系统与后台」 (Clean 2 rows without right hints)
+            DrawSectionHeader(g, _lblSystemSectionRect, L10n.SectionSystemAndBg);
+            DrawCardSurface(g, _systemCardRect);
+
+            DrawToggleRow(
+                g,
+                _chkKeepAliveRect,
+                L10n.KeepAliveLabel,
+                null,
+                _keepInBackground,
+                interactable && _chkKeepAliveRect.Contains(_mousePos));
+
+            DrawCardDivider(g, _systemCardRect, _chkAutoStartRect.Top);
+
+            DrawToggleRow(
+                g,
+                _chkAutoStartRect,
+                L10n.AutoStartLabel,
+                null,
+                _autoStart,
+                interactable && _chkAutoStartRect.Contains(_mousePos));
+
+            // 5. Bottom Status / Update Check Area (strictly inside window bounds)
+            DrawBottomStatusArea(g, interactable);
+
+            // 6. Top-most in-window Language Selector Popup Overlay (right-aligned inside window bounds)
+            if (_isLanguageMenuOpen)
             {
-                DrawAlignedFolderPathLine(g, _lblAutoSavePathRect, _autoSaveDir, pathLinkHover);
-                DrawFolderActionButton(g, _btnOpenDirRect, "打开目录", openBtnHover);
+                DrawLanguagePopupOverlay(g);
             }
-            DrawFolderActionButton(g, _btnChooseDirRect, hasSaveDir ? "更改目录" : "选择目录", chooseBtnHover);
-
-            // Unified in-window bottom status / update row (strictly bounded within _bottomStatusRowRect)
-            DrawBottomStatusArea(g);
         }
 
-        private void DrawBottomStatusArea(Graphics g)
+        private void DrawSectionHeader(Graphics g, Rectangle rect, string text)
         {
-            _lnkPullUpdateRect = Rectangle.Empty;
-            _lnkDismissUpdateRect = Rectangle.Empty;
+            Color col = Color.FromArgb(230, UiTheme.TextSecondary.R, UiTheme.TextSecondary.G, UiTheme.TextSecondary.B);
+            using (SolidBrush b = new SolidBrush(col))
+            using (StringFormat sf = new StringFormat
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.EllipsisCharacter
+            })
+            {
+                g.DrawString(text, _sectionFont, b, rect, sf);
+            }
+        }
 
+        private static void DrawCardSurface(Graphics g, Rectangle rect)
+        {
+            int r = UiTheme.S(10);
+            Color stroke = Color.FromArgb(
+                UiTheme.IsDarkMode ? 145 : 190,
+                UiTheme.BorderSubtle.R,
+                UiTheme.BorderSubtle.G,
+                UiTheme.BorderSubtle.B);
+            using (SolidBrush fill = new SolidBrush(UiTheme.BgCard))
+            using (Pen pen = new Pen(stroke, 1f))
+            {
+                UiTheme.FillRoundedRect(g, fill, rect, r);
+                UiTheme.DrawRoundedRect(g, pen, rect, r);
+            }
+        }
+
+        private static void DrawCardDivider(Graphics g, Rectangle cardRect, int y)
+        {
+            Color divCol = Color.FromArgb(
+                UiTheme.IsDarkMode ? 140 : 168,
+                UiTheme.DividerColor.R,
+                UiTheme.DividerColor.G,
+                UiTheme.DividerColor.B);
+            using (Pen p = new Pen(divCol, 1f))
+            {
+                g.DrawLine(p, cardRect.Left + UiTheme.S(14), y, cardRect.Right - UiTheme.S(14), y);
+            }
+        }
+
+        private void DrawCaptureButton(
+            Graphics g,
+            Rectangle rect,
+            Rectangle badgeRect,
+            string label,
+            string hotkey,
+            bool btnHovered,
+            bool badgeHovered,
+            bool recording)
+        {
+            Color bg = btnHovered ? UiTheme.Lighten(UiTheme.WeChatGreen, 14) : UiTheme.WeChatGreen;
+            using (SolidBrush b = new SolidBrush(bg))
+            {
+                UiTheme.FillRoundedRect(g, b, rect, UiTheme.S(10));
+            }
+
+            int availTextW = Math.Max(UiTheme.S(80), badgeRect.Left - (rect.X + UiTheme.S(16)) - UiTheme.S(8));
+            Rectangle textRect = new Rectangle(rect.X + UiTheme.S(16), rect.Y, availTextW, rect.Height);
+            using (StringFormat sf = new StringFormat
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.EllipsisCharacter
+            })
+            {
+                g.DrawString(label, _actionFont, Brushes.White, textRect, sf);
+            }
+
+            Color badgeBg = recording
+                ? UiTheme.AccentOrange
+                : (badgeHovered ? Color.FromArgb(95, 0, 0, 0) : Color.FromArgb(48, 0, 0, 0));
+            using (SolidBrush bb = new SolidBrush(badgeBg))
+            {
+                UiTheme.FillRoundedRect(g, bb, badgeRect, UiTheme.S(6));
+            }
+            if (recording || badgeHovered)
+            {
+                Color strokeCol = recording ? Color.White : Color.FromArgb(115, 255, 255, 255);
+                using (Pen bp = new Pen(strokeCol, 1f))
+                {
+                    UiTheme.DrawRoundedRect(g, bp, badgeRect, UiTheme.S(6));
+                }
+            }
+
+            using (SolidBrush fg = new SolidBrush(recording ? Color.Black : Color.White))
             using (StringFormat sfCenter = new StringFormat
             {
                 Alignment = StringAlignment.Center,
@@ -944,108 +1473,162 @@ namespace SpanShot
                 Trimming = StringTrimming.EllipsisCharacter
             })
             {
-                if (_pullingUpdate && _availableUpdate != null)
-                {
-                    string dlText = string.Format("正在拉取 {0}... {1}%", _availableUpdate.TagName, _pullProgressPct);
-                    using (SolidBrush lb = new SolidBrush(UiTheme.LinkBlue))
-                    {
-                        g.DrawString(dlText, _hotkeyFont, lb, _bottomStatusRowRect, sfCenter);
-                    }
-
-                    int barW = UiTheme.S(160);
-                    int barH = UiTheme.S(3);
-                    Rectangle barTrack = new Rectangle((Width - barW) / 2, _bottomStatusRowRect.Bottom + UiTheme.S(1), barW, barH);
-                    int fillW = Math.Max(UiTheme.S(6), (barW * _pullProgressPct) / 100);
-                    using (SolidBrush trackBrush = new SolidBrush(UiTheme.BgCard))
-                    using (SolidBrush fillBrush = new SolidBrush(UiTheme.LinkBlue))
-                    {
-                        UiTheme.FillRoundedRect(g, trackBrush, barTrack, UiTheme.S(2));
-                        UiTheme.FillRoundedRect(g, fillBrush, new Rectangle(barTrack.X, barTrack.Y, fillW, barH), UiTheme.S(2));
-                    }
-                    return;
-                }
-
-                if (_checkingUpdate)
-                {
-                    using (SolidBrush sb = new SolidBrush(UiTheme.TextSecondary))
-                    {
-                        g.DrawString("正在检查更新...", _hotkeyFont, sb, _bottomStatusRowRect, sfCenter);
-                    }
-                    return;
-                }
-
-                if (!string.IsNullOrEmpty(_noticeText))
-                {
-                    bool clickable = _noticeClickAction != NoticeClickAction.None;
-                    bool hovered = clickable && _bottomStatusRowRect.Contains(_mousePos);
-                    Color col = hovered ? UiTheme.Lighten(_noticeColor, UiTheme.IsDarkMode ? 22 : -22) : _noticeColor;
-                    using (SolidBrush nb = new SolidBrush(col))
-                    {
-                        g.DrawString(_noticeText, _hotkeyFont, nb, _bottomStatusRowRect, sfCenter);
-                    }
-                    return;
-                }
-
-                if (_availableUpdate != null && _availableUpdate.IsNewer)
-                {
-                    string prefix = string.Format("发现新版本 {0} ·", _availableUpdate.TagName);
-                    string actionText = string.IsNullOrEmpty(_availableUpdate.WindowsDownloadUrl) ? "前往下载" : "拉取更新";
-                    string dismissText = "忽略";
-
-                    StringFormat sfTypo = StringFormat.GenericTypographic;
-                    int wPrefix = (int)Math.Ceiling(g.MeasureString(prefix, _hotkeyFont, 1000, sfTypo).Width);
-                    int dotGap = UiTheme.S(6);
-                    int wAction = (int)Math.Ceiling(g.MeasureString(actionText, _hotkeyFont, 1000, sfTypo).Width);
-                    int gap = UiTheme.S(12);
-                    int wDismiss = (int)Math.Ceiling(g.MeasureString(dismissText, _hotkeyFont, 1000, sfTypo).Width);
-                    int textH = (int)Math.Ceiling(g.MeasureString("测", _hotkeyFont, 200, sfTypo).Height);
-                    int totalW = wPrefix + dotGap + wAction + gap + wDismiss;
-
-                    int startX = Math.Max(_bottomStatusRowRect.X, (Width - totalW) / 2);
-                    int rowY = _bottomStatusRowRect.Y;
-                    int rowH = _bottomStatusRowRect.Height;
-                    float drawY = rowY + (rowH - textH) / 2f;
-
-                    int actionX = startX + wPrefix + dotGap;
-                    int dismissX = actionX + wAction + gap;
-                    _lnkPullUpdateRect = new Rectangle(actionX - UiTheme.S(2), rowY, wAction + UiTheme.S(4), rowH);
-                    _lnkDismissUpdateRect = new Rectangle(dismissX - UiTheme.S(2), rowY, wDismiss + UiTheme.S(4), rowH);
-
-                    bool pullHover = _lnkPullUpdateRect.Contains(_mousePos);
-                    bool dismissHover = _lnkDismissUpdateRect.Contains(_mousePos);
-
-                    Color pullCol = pullHover
-                        ? UiTheme.Lighten(UiTheme.LinkBlue, UiTheme.IsDarkMode ? 24 : -24)
-                        : UiTheme.LinkBlue;
-                    Color dismissCol = dismissHover ? UiTheme.TextPrimary : UiTheme.TextSecondary;
-
-                    using (SolidBrush bPrefix = new SolidBrush(UiTheme.TextSecondary))
-                    using (SolidBrush bPull = new SolidBrush(pullCol))
-                    using (SolidBrush bDismiss = new SolidBrush(dismissCol))
-                    {
-                        g.DrawString(prefix, _hotkeyFont, bPrefix, new PointF(startX, drawY), sfTypo);
-                        g.DrawString(actionText, _hotkeyFont, bPull, new PointF(actionX, drawY), sfTypo);
-                        g.DrawString(dismissText, _hotkeyFont, bDismiss, new PointF(dismissX, drawY), sfTypo);
-                    }
-                    return;
-                }
-
-                bool linkHover = _lnkUpdateRect.Contains(_mousePos);
-                Color linkColor = linkHover
-                    ? UiTheme.Lighten(UiTheme.LinkBlue, UiTheme.IsDarkMode ? 24 : -24)
-                    : UiTheme.LinkBlue;
-                using (SolidBrush lb = new SolidBrush(linkColor))
-                {
-                    g.DrawString("检查更新", _hotkeyFont, lb, _bottomStatusRowRect, sfCenter);
-                }
+                g.DrawString(hotkey, recording ? _hotkeyRecFont : _hotkeyFont, fg, badgeRect, sfCenter);
             }
         }
 
-        private void DrawFolderActionButton(Graphics g, Rectangle rect, string text, bool hovered)
+        private void DrawToggleRow(
+            Graphics g,
+            Rectangle rect,
+            string label,
+            string rightHint,
+            bool isChecked,
+            bool hovered)
         {
-            Color fill = hovered ? UiTheme.BgCardHover : UiTheme.BgCard;
+            int swW = UiTheme.S(32);
+            int swH = UiTheme.S(18);
+            Rectangle swRect = new Rectangle(
+                rect.Right - swW,
+                rect.Y + (rect.Height - swH) / 2,
+                swW,
+                swH);
+
+            int maxAvailW = swRect.Left - rect.Left - UiTheme.S(8);
+            int measuredTitleW = TextRenderer.MeasureText(
+                label ?? string.Empty,
+                _optionFont,
+                new Size(int.MaxValue, int.MaxValue),
+                TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width + UiTheme.S(6);
+            int titleW = Math.Min(maxAvailW, measuredTitleW);
+            Rectangle lblRect = new Rectangle(rect.X, rect.Y, titleW, rect.Height);
+
+            using (SolidBrush tb = new SolidBrush(UiTheme.TextPrimary))
+            using (StringFormat sfLeft = new StringFormat
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.EllipsisCharacter
+            })
+            {
+                g.DrawString(label, _optionFont, tb, lblRect, sfLeft);
+            }
+
+            if (!string.IsNullOrEmpty(rightHint))
+            {
+                int hintX = lblRect.Right + UiTheme.S(4);
+                int hintW = swRect.Left - UiTheme.S(8) - hintX;
+                if (hintW >= UiTheme.S(32))
+                {
+                    Rectangle hintRect = new Rectangle(hintX, rect.Y, hintW, rect.Height);
+                    Color hintCol = Color.FromArgb(
+                        hovered ? 242 : 198,
+                        UiTheme.TextSecondary.R,
+                        UiTheme.TextSecondary.G,
+                        UiTheme.TextSecondary.B);
+                    using (SolidBrush hb = new SolidBrush(hintCol))
+                    using (StringFormat sfRight = new StringFormat
+                    {
+                        Alignment = StringAlignment.Far,
+                        LineAlignment = StringAlignment.Center,
+                        FormatFlags = StringFormatFlags.NoWrap,
+                        Trimming = StringTrimming.EllipsisCharacter
+                    })
+                    {
+                        g.DrawString(rightHint, _hintFont, hb, hintRect, sfRight);
+                    }
+                }
+            }
+
+            UiTheme.DrawToggleSwitch(g, swRect, isChecked, hovered);
+        }
+
+        private void DrawAutoSaveRow(Graphics g, bool interactable)
+        {
+            Rectangle rowRect = _chkAutoSaveRect;
+            int topLineH = UiTheme.S(34);
+            int swW = UiTheme.S(32);
+            int swH = UiTheme.S(18);
+            Rectangle swRect = new Rectangle(
+                rowRect.Right - swW,
+                rowRect.Y + (topLineH - swH) / 2,
+                swW,
+                swH);
+
+            bool hasSaveDir = !string.IsNullOrEmpty(_autoSaveDir);
+            string changeText = hasSaveDir ? L10n.BtnChangeDir : L10n.BtnSelectDir;
+            string openText = L10n.BtnOpenDir;
+
+            int changeBtnW = Math.Max(UiTheme.S(48), (int)Math.Ceiling(g.MeasureString(changeText, _dirBtnFont).Width) + UiTheme.S(16));
+            int openBtnW = Math.Max(UiTheme.S(48), (int)Math.Ceiling(g.MeasureString(openText, _dirBtnFont).Width) + UiTheme.S(16));
+            int dirBtnH = UiTheme.S(20);
+            int dirBtnY = rowRect.Y + (topLineH - dirBtnH) / 2;
+
+            _btnChooseDirRect = new Rectangle(swRect.Left - UiTheme.S(8) - changeBtnW, dirBtnY, changeBtnW, dirBtnH);
+            _btnOpenDirRect = hasSaveDir
+                ? new Rectangle(_btnChooseDirRect.Left - UiTheme.S(6) - openBtnW, dirBtnY, openBtnW, dirBtnH)
+                : Rectangle.Empty;
+
+            bool chooseHover = interactable && _btnChooseDirRect.Contains(_mousePos);
+            bool openHover = interactable && hasSaveDir && _btnOpenDirRect.Contains(_mousePos);
+            bool pathHover = interactable && hasSaveDir && !chooseHover && !openHover && _lblAutoSavePathRect.Contains(_mousePos);
+            bool mainRowHover = interactable &&
+                                rowRect.Contains(_mousePos) &&
+                                _mousePos.Y <= rowRect.Y + topLineH &&
+                                !chooseHover && !openHover && !pathHover;
+
+            int rightActionLeft = hasSaveDir ? _btnOpenDirRect.Left : _btnChooseDirRect.Left;
+            int titleW = Math.Max(UiTheme.S(54), rightActionLeft - rowRect.Left - UiTheme.S(6));
+            Rectangle titleRect = new Rectangle(rowRect.X, rowRect.Y, titleW, topLineH);
+
+            using (SolidBrush tb = new SolidBrush(UiTheme.TextPrimary))
+            using (StringFormat sfLeft = new StringFormat
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.EllipsisCharacter
+            })
+            {
+                g.DrawString(L10n.AutoSaveLabel, _optionFont, tb, titleRect, sfLeft);
+            }
+
+            if (hasSaveDir)
+            {
+                DrawSmallDirButton(g, _btnOpenDirRect, openText, openHover);
+            }
+            DrawSmallDirButton(g, _btnChooseDirRect, changeText, chooseHover);
+            UiTheme.DrawToggleSwitch(g, swRect, _autoSave, mainRowHover);
+
+            Rectangle noteRect = new Rectangle(rowRect.X, rowRect.Y + topLineH - UiTheme.S(1), rowRect.Width, UiTheme.S(21));
+            if (!hasSaveDir)
+            {
+                _lblAutoSavePathRect = Rectangle.Empty;
+                Color noteCol = Color.FromArgb(198, UiTheme.TextSecondary.R, UiTheme.TextSecondary.G, UiTheme.TextSecondary.B);
+                using (SolidBrush nb = new SolidBrush(noteCol))
+                using (StringFormat sfNote = new StringFormat
+                {
+                    Alignment = StringAlignment.Near,
+                    LineAlignment = StringAlignment.Center,
+                    FormatFlags = StringFormatFlags.NoWrap,
+                    Trimming = StringTrimming.EllipsisCharacter
+                })
+                {
+                    g.DrawString(L10n.AutoSaveNoDirNote, _subNoteFont, nb, noteRect, sfNote);
+                }
+            }
+            else
+            {
+                _lblAutoSavePathRect = noteRect;
+                DrawFolderPathLine(g, noteRect, _autoSaveDir, pathHover);
+            }
+        }
+
+        private void DrawSmallDirButton(Graphics g, Rectangle rect, string text, bool hovered)
+        {
+            Color fill = hovered ? UiTheme.BgCardHover : UiTheme.BgDark;
             Color borderCol = hovered ? UiTheme.WeChatGreen : UiTheme.BorderSubtle;
-            Color fg = UiTheme.TextPrimary;
+            Color fg = hovered ? UiTheme.TextPrimary : UiTheme.TextSecondary;
 
             using (SolidBrush b = new SolidBrush(fill))
             using (Pen p = new Pen(borderCol, 1f))
@@ -1063,103 +1646,67 @@ namespace SpanShot
             }
         }
 
-        private void DrawCaptureButton(Graphics g, Rectangle rect, string label, string hotkey, bool hovered)
+        private void DrawFolderPathLine(Graphics g, Rectangle rowRect, string folderPath, bool hovered)
         {
-            Color bg = hovered ? UiTheme.Lighten(UiTheme.WeChatGreen, 14) : UiTheme.WeChatGreen;
-            using (SolidBrush b = new SolidBrush(bg))
-            {
-                UiTheme.FillRoundedRect(g, b, rect, UiTheme.S(8));
-            }
+            Color col = hovered ? UiTheme.WeChatGreen : Color.FromArgb(218, UiTheme.TextSecondary.R, UiTheme.TextSecondary.G, UiTheme.TextSecondary.B);
 
-            Rectangle textRect = new Rectangle(rect.X + UiTheme.S(18), rect.Y, rect.Width - UiTheme.S(100), rect.Height);
-            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center })
+            // For CJK languages (zh-Hans, zh-Hant, ja, ko), apply optical ink-centroid alignment between CJK prefix and Latin path
+            if (L10n.Current.IsCjk())
             {
-                g.DrawString(label, _actionFont, Brushes.White, textRect, sf);
-            }
-
-            Rectangle hkRect = new Rectangle(rect.Right - UiTheme.S(76), rect.Y + (rect.Height - UiTheme.S(24)) / 2, UiTheme.S(60), UiTheme.S(24));
-            using (SolidBrush hkb = new SolidBrush(Color.FromArgb(45, 0, 0, 0)))
-            using (StringFormat sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-            {
-                UiTheme.FillRoundedRect(g, hkb, hkRect, UiTheme.S(5));
-                g.DrawString(hotkey, _hotkeyFont, Brushes.White, hkRect, sfCenter);
-            }
-        }
-
-        private void DrawCheckboxOption(Graphics g, Rectangle rect, string label, string subNote, bool isChecked, bool hovered, bool pathEllipsis, bool highlightSubNote, int subNoteOffsetY)
-        {
-            int boxSz = UiTheme.S(16);
-            int boxY = rect.Y + UiTheme.S(4);
-            Rectangle boxRect = new Rectangle(rect.X, boxY, boxSz, boxSz);
-
-            if (isChecked)
-            {
-                using (SolidBrush b = new SolidBrush(UiTheme.WeChatGreen))
+                string cjkWord = L10n.AutoSaveDirPrefixWord.Replace(":", "").Trim();
+                if (!_cachedPathOpticalDy.HasValue || !_cachedOpticalLang.HasValue || _cachedOpticalLang.Value != L10n.Current)
                 {
-                    UiTheme.FillRoundedRect(g, b, boxRect, UiTheme.S(4));
+                    float cjkRel;
+                    _cachedPathOpticalDy = ComputeInkMidpointOffset(_subNoteFont, cjkWord, @"C:\Users\SpanShot", out cjkRel);
+                    _cachedCjkCenterRelDy = cjkRel;
+                    _cachedOpticalLang = L10n.Current;
                 }
-                using (Pen checkPen = new Pen(Color.White, Math.Max(1.6f, 1.6f * UiTheme.DpiScale)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-                {
-                    int cx = boxRect.X + boxSz / 2;
-                    int cy = boxRect.Y + boxSz / 2;
-                    g.DrawLine(checkPen, cx - UiTheme.S(4), cy, cx - UiTheme.S(1), cy + UiTheme.S(3));
-                    g.DrawLine(checkPen, cx - UiTheme.S(1), cy + UiTheme.S(3), cx + UiTheme.S(4), cy - UiTheme.S(3));
-                }
-            }
-            else
-            {
-                using (SolidBrush b = new SolidBrush(UiTheme.BgCard))
-                using (Pen p = new Pen(hovered ? UiTheme.WeChatGreen : UiTheme.BorderSubtle, 1f))
-                {
-                    UiTheme.FillRoundedRect(g, b, boxRect, UiTheme.S(4));
-                    UiTheme.DrawRoundedRect(g, p, boxRect, UiTheme.S(4));
-                }
-            }
 
-            int textX = boxRect.Right + UiTheme.S(8);
-            int textW = rect.Width - boxSz - UiTheme.S(8);
-            Rectangle lblRect = new Rectangle(textX, rect.Y, textW, UiTheme.S(24));
-            using (SolidBrush tb = new SolidBrush(UiTheme.TextPrimary))
-            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center })
-            {
-                g.DrawString(label, _optionFont, tb, lblRect, sf);
-            }
+                StringFormat sfTypo = StringFormat.GenericTypographic;
+                int prefixW = (int)Math.Ceiling(g.MeasureString(cjkWord, _subNoteFont, 400, sfTypo).Width);
+                int colonSpaceW = UiTheme.S(9);
 
-            if (!string.IsNullOrEmpty(subNote))
-            {
-                Rectangle noteRect = new Rectangle(textX, rect.Y + subNoteOffsetY, textW, UiTheme.S(20));
-                Color subColor = highlightSubNote ? UiTheme.AccentTeal : UiTheme.TextSecondary;
-                using (SolidBrush nb = new SolidBrush(subColor))
-                using (StringFormat sf = new StringFormat
+                using (SolidBrush b = new SolidBrush(col))
+                using (StringFormat sfPrefix = new StringFormat
+                {
+                    Alignment = StringAlignment.Near,
+                    LineAlignment = StringAlignment.Center,
+                    FormatFlags = StringFormatFlags.NoWrap
+                })
+                using (StringFormat sfPath = new StringFormat
                 {
                     Alignment = StringAlignment.Near,
                     LineAlignment = StringAlignment.Center,
                     FormatFlags = StringFormatFlags.NoWrap,
-                    Trimming = pathEllipsis ? StringTrimming.EllipsisPath : StringTrimming.EllipsisCharacter
+                    Trimming = StringTrimming.EllipsisPath
                 })
                 {
-                    g.DrawString(subNote, _subNoteFont, nb, noteRect, sf);
+                    RectangleF prefixRect = new RectangleF(rowRect.X, rowRect.Y, prefixW + UiTheme.S(8), rowRect.Height);
+                    g.DrawString(cjkWord, _subNoteFont, b, prefixRect, sfPrefix);
+
+                    float dotRadius = Math.Max(0.95f, 0.95f * UiTheme.DpiScale);
+                    float colonCenterX = rowRect.X + prefixW + UiTheme.S(5);
+                    float cjkCenterY = rowRect.Y + rowRect.Height * 0.5f + _cachedCjkCenterRelDy;
+                    float dotOffset = Math.Max(2.2f, 2.3f * UiTheme.DpiScale);
+                    g.FillEllipse(b, colonCenterX - dotRadius, cjkCenterY - dotOffset - dotRadius, dotRadius * 2f, dotRadius * 2f);
+                    g.FillEllipse(b, colonCenterX - dotRadius, cjkCenterY + dotOffset - dotRadius, dotRadius * 2f, dotRadius * 2f);
+
+                    float pathX = rowRect.X + prefixW + colonSpaceW;
+                    RectangleF pathRect = new RectangleF(
+                        pathX,
+                        rowRect.Y + _cachedPathOpticalDy.Value,
+                        Math.Max(10f, rowRect.Right - pathX),
+                        rowRect.Height);
+                    g.DrawString(folderPath, _subNoteFont, b, pathRect, sfPath);
                 }
-            }
-        }
-
-        private void DrawAlignedFolderPathLine(Graphics g, Rectangle rowRect, string folderPath, bool hovered)
-        {
-            if (!_cachedPathOpticalDy.HasValue)
-            {
-                float cjkRel;
-                _cachedPathOpticalDy = ComputeInkMidpointOffset(_subNoteFont, "目录", @"C:\Users\taich", out cjkRel);
-                _cachedCjkCenterRelDy = cjkRel;
+                return;
             }
 
-            Color col = hovered ? UiTheme.AccentTeal : UiTheme.TextSecondary;
-            const string prefix = "目录";
-            StringFormat sfTypo = StringFormat.GenericTypographic;
-            int prefixW = (int)Math.Ceiling(g.MeasureString(prefix, _subNoteFont, 400, sfTypo).Width);
-            int colonSpaceW = UiTheme.S(9);
-
+            // Non-CJK languages (en, fr, de, es, pt, ru): natural shared Latin/Cyrillic baseline + EllipsisPath
+            string prefix = L10n.AutoSaveDirPrefixWord;
+            int latPrefixW = (int)Math.Ceiling(g.MeasureString(prefix, _subNoteFont, 400, StringFormat.GenericTypographic).Width) + UiTheme.S(3);
             using (SolidBrush b = new SolidBrush(col))
-            using (StringFormat sfPrefix = new StringFormat
+            using (StringFormat sfLeft = new StringFormat
             {
                 Alignment = StringAlignment.Near,
                 LineAlignment = StringAlignment.Center,
@@ -1173,25 +1720,9 @@ namespace SpanShot
                 Trimming = StringTrimming.EllipsisPath
             })
             {
-                RectangleF prefixRect = new RectangleF(rowRect.X, rowRect.Y, prefixW + UiTheme.S(8), rowRect.Height);
-                g.DrawString(prefix, _subNoteFont, b, prefixRect, sfPrefix);
-
-                // Draw optically centered colon dots aligned to the exact CJK glyph ink centroid
-                float dotRadius = Math.Max(0.95f, 0.95f * UiTheme.DpiScale);
-                float colonCenterX = rowRect.X + prefixW + UiTheme.S(5);
-                float cjkCenterY = rowRect.Y + rowRect.Height * 0.5f + _cachedCjkCenterRelDy;
-                float dotOffset = Math.Max(2.2f, 2.3f * UiTheme.DpiScale);
-                g.FillEllipse(b, colonCenterX - dotRadius, cjkCenterY - dotOffset - dotRadius, dotRadius * 2f, dotRadius * 2f);
-                g.FillEllipse(b, colonCenterX - dotRadius, cjkCenterY + dotOffset - dotRadius, dotRadius * 2f, dotRadius * 2f);
-
-                float pathX = rowRect.X + prefixW + colonSpaceW;
-                RectangleF pathRect = new RectangleF(
-                    pathX,
-                    rowRect.Y + _cachedPathOpticalDy.Value,
-                    Math.Max(10f, rowRect.Right - pathX),
-                    rowRect.Height);
-
-                g.DrawString(folderPath, _subNoteFont, b, pathRect, sfPath);
+                g.DrawString(prefix, _subNoteFont, b, new RectangleF(rowRect.X, rowRect.Y, latPrefixW + UiTheme.S(8), rowRect.Height), sfLeft);
+                float pathX = rowRect.X + latPrefixW;
+                g.DrawString(folderPath, _subNoteFont, b, new RectangleF(pathX, rowRect.Y, Math.Max(10f, rowRect.Right - pathX), rowRect.Height), sfPath);
             }
         }
 
@@ -1255,29 +1786,252 @@ namespace SpanShot
             }
         }
 
+        private void DrawBottomStatusArea(Graphics g, bool interactable)
+        {
+            _lnkUpdateRect = Rectangle.Empty;
+            _lnkPullUpdateRect = Rectangle.Empty;
+            _lnkDismissUpdateRect = Rectangle.Empty;
+
+            using (StringFormat sfCenter = new StringFormat
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap,
+                Trimming = StringTrimming.EllipsisCharacter
+            })
+            {
+                if (_pullingUpdate && _availableUpdate != null)
+                {
+                    string dlText = L10n.PullingUpdate(_availableUpdate.NormalizedVersion, _pullProgressPct);
+                    using (SolidBrush lb = new SolidBrush(UiTheme.LinkBlue))
+                    {
+                        g.DrawString(dlText, _subNoteFont, lb, _bottomStatusRowRect, sfCenter);
+                    }
+
+                    int barW = UiTheme.S(160);
+                    int barH = UiTheme.S(3);
+                    Rectangle barTrack = new Rectangle((Width - barW) / 2, _bottomStatusRowRect.Bottom, barW, barH);
+                    int fillW = Math.Max(UiTheme.S(6), (barW * _pullProgressPct) / 100);
+                    using (SolidBrush trackBrush = new SolidBrush(UiTheme.BgCard))
+                    using (SolidBrush fillBrush = new SolidBrush(UiTheme.LinkBlue))
+                    {
+                        UiTheme.FillRoundedRect(g, trackBrush, barTrack, UiTheme.S(2));
+                        UiTheme.FillRoundedRect(g, fillBrush, new Rectangle(barTrack.X, barTrack.Y, fillW, barH), UiTheme.S(2));
+                    }
+                    return;
+                }
+
+                if (_checkingUpdate)
+                {
+                    using (SolidBrush sb = new SolidBrush(UiTheme.TextSecondary))
+                    {
+                        g.DrawString(L10n.CheckingUpdate, _subNoteFont, sb, _bottomStatusRowRect, sfCenter);
+                    }
+                    return;
+                }
+
+                if (!string.IsNullOrEmpty(_noticeText))
+                {
+                    bool clickable = interactable && _noticeClickAction != NoticeClickAction.None;
+                    bool hovered = clickable && _bottomStatusRowRect.Contains(_mousePos);
+                    Color col = hovered ? UiTheme.Lighten(_noticeColor, UiTheme.IsDarkMode ? 22 : -22) : _noticeColor;
+                    using (SolidBrush nb = new SolidBrush(col))
+                    {
+                        g.DrawString(_noticeText, _subNoteFont, nb, _bottomStatusRowRect, sfCenter);
+                    }
+                    return;
+                }
+
+                if (_availableUpdate != null && _availableUpdate.IsNewer)
+                {
+                    string prefix = L10n.NewVersionFoundPrefix(_availableUpdate.NormalizedVersion);
+                    string actionText = string.IsNullOrEmpty(_availableUpdate.WindowsDownloadUrl) ? L10n.GoToDownload : L10n.PullUpdateNow;
+                    string dismissText = L10n.IgnoreUpdate;
+
+                    StringFormat sfTypo = StringFormat.GenericTypographic;
+                    int wPrefix = (int)Math.Ceiling(g.MeasureString(prefix, _subNoteFont, 1000, sfTypo).Width);
+                    int dotGap = UiTheme.S(4);
+                    int wAction = (int)Math.Ceiling(g.MeasureString(actionText, _subNoteFont, 1000, sfTypo).Width);
+                    int gap = UiTheme.S(10);
+                    int wDismiss = (int)Math.Ceiling(g.MeasureString(dismissText, _subNoteFont, 1000, sfTypo).Width);
+                    int textH = (int)Math.Ceiling(g.MeasureString("Ag测", _subNoteFont, 200, sfTypo).Height);
+                    int totalW = wPrefix + dotGap + wAction + gap + wDismiss;
+
+                    int startX = Math.Max(_bottomStatusRowRect.X, (Width - totalW) / 2);
+                    int rowY = _bottomStatusRowRect.Y;
+                    int rowH = _bottomStatusRowRect.Height;
+                    float drawY = rowY + (rowH - textH) / 2f;
+
+                    int actionX = startX + wPrefix + dotGap;
+                    int dismissX = actionX + wAction + gap;
+                    _lnkPullUpdateRect = new Rectangle(actionX - UiTheme.S(2), rowY, wAction + UiTheme.S(4), rowH);
+                    _lnkDismissUpdateRect = new Rectangle(dismissX - UiTheme.S(2), rowY, wDismiss + UiTheme.S(4), rowH);
+
+                    bool pullHover = interactable && _lnkPullUpdateRect.Contains(_mousePos);
+                    bool dismissHover = interactable && _lnkDismissUpdateRect.Contains(_mousePos);
+
+                    Color pullCol = pullHover
+                        ? UiTheme.Lighten(UiTheme.LinkBlue, UiTheme.IsDarkMode ? 24 : -24)
+                        : UiTheme.LinkBlue;
+                    Color dismissCol = dismissHover ? UiTheme.TextPrimary : UiTheme.TextSecondary;
+
+                    using (SolidBrush bPrefix = new SolidBrush(UiTheme.TextPrimary))
+                    using (SolidBrush bPull = new SolidBrush(pullCol))
+                    using (SolidBrush bDismiss = new SolidBrush(dismissCol))
+                    {
+                        g.DrawString(prefix, _subNoteFont, bPrefix, new PointF(startX, drawY), sfTypo);
+                        g.DrawString(actionText, _subNoteFont, bPull, new PointF(actionX, drawY), sfTypo);
+                        g.DrawString(dismissText, _subNoteFont, bDismiss, new PointF(dismissX, drawY), sfTypo);
+                    }
+                    return;
+                }
+
+                string checkText = L10n.CheckUpdate;
+                int cw = Math.Min(_bottomStatusRowRect.Width, (int)Math.Ceiling(g.MeasureString(checkText, _subNoteFont).Width) + UiTheme.S(16));
+                _lnkUpdateRect = new Rectangle(
+                    _bottomStatusRowRect.X + (_bottomStatusRowRect.Width - cw) / 2,
+                    _bottomStatusRowRect.Y,
+                    cw,
+                    _bottomStatusRowRect.Height);
+
+                bool linkHover = interactable && _lnkUpdateRect.Contains(_mousePos);
+                Color linkColor = linkHover
+                    ? UiTheme.Lighten(UiTheme.LinkBlue, UiTheme.IsDarkMode ? 24 : -24)
+                    : UiTheme.LinkBlue;
+                using (SolidBrush lb = new SolidBrush(linkColor))
+                {
+                    g.DrawString(checkText, _subNoteFont, lb, _bottomStatusRowRect, sfCenter);
+                }
+            }
+        }
+
+        private void DrawLanguagePopupOverlay(Graphics g)
+        {
+            Rectangle popup = _langPopupRect;
+            int r = UiTheme.S(10);
+
+            // Soft layered elevation shadow (strictly inside window bounds)
+            for (int i = 3; i >= 1; i--)
+            {
+                int spread = UiTheme.S(i * 2);
+                int dy = UiTheme.S(i + 1);
+                Rectangle shRect = new Rectangle(
+                    popup.X - spread / 2,
+                    popup.Y + dy - spread / 2,
+                    popup.Width + spread,
+                    popup.Height + spread);
+                int alpha = UiTheme.IsDarkMode ? (32 - i * 7) : (16 - i * 3);
+                using (SolidBrush sb = new SolidBrush(Color.FromArgb(Math.Max(4, alpha), 0, 0, 0)))
+                {
+                    UiTheme.FillRoundedRect(g, sb, shRect, r + spread / 2);
+                }
+            }
+
+            Color popupBg = UiTheme.ToolbarBg;
+            using (SolidBrush bg = new SolidBrush(popupBg))
+            using (Pen border = new Pen(UiTheme.BorderSubtle, 1f))
+            {
+                UiTheme.FillRoundedRect(g, bg, popup, r);
+                UiTheme.DrawRoundedRect(g, border, popup, r);
+            }
+
+            AppLanguage[] langs = AppLanguageExtensions.AllLanguages;
+            int rowH = UiTheme.S(28);
+            int padTop = UiTheme.S(6);
+            int padSide = UiTheme.S(6);
+
+            using (StringFormat sfLeft = new StringFormat
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap
+            })
+            {
+                for (int i = 0; i < langs.Length; i++)
+                {
+                    AppLanguage lang = langs[i];
+                    Rectangle rowRect = new Rectangle(
+                        popup.X + padSide,
+                        popup.Y + padTop + i * rowH,
+                        popup.Width - padSide * 2,
+                        rowH);
+
+                    bool selected = (lang == L10n.Current);
+                    bool hovered = rowRect.Contains(_mousePos);
+
+                    if (hovered)
+                    {
+                        Color hoverFill = Color.FromArgb(
+                            UiTheme.IsDarkMode ? 56 : 30,
+                            UiTheme.WeChatGreen.R,
+                            UiTheme.WeChatGreen.G,
+                            UiTheme.WeChatGreen.B);
+                        using (SolidBrush hb = new SolidBrush(hoverFill))
+                        {
+                            UiTheme.FillRoundedRect(g, hb, rowRect, UiTheme.S(6));
+                        }
+                    }
+
+                    if (selected)
+                    {
+                        float u = UiTheme.DpiScale;
+                        float cx = rowRect.X + 13f * u;
+                        float cy = rowRect.Y + rowRect.Height / 2f;
+                        using (Pen cp = new Pen(UiTheme.WeChatGreen, Math.Max(1.6f, 1.8f * u))
+                        {
+                            StartCap = LineCap.Round,
+                            EndCap = LineCap.Round,
+                            LineJoin = LineJoin.Round
+                        })
+                        {
+                            g.DrawLines(cp, new PointF[]
+                            {
+                                new PointF(cx - 4.0f * u, cy + 0.4f * u),
+                                new PointF(cx - 1.0f * u, cy + 3.4f * u),
+                                new PointF(cx + 4.5f * u, cy - 3.0f * u)
+                            });
+                        }
+                    }
+
+                    Rectangle textRect = new Rectangle(
+                        rowRect.X + UiTheme.S(25),
+                        rowRect.Y,
+                        rowRect.Width - UiTheme.S(30),
+                        rowRect.Height);
+                    Font itemFont = selected ? _langItemBoldFont : _langItemFont;
+                    Color itemColor = selected ? UiTheme.WeChatGreen : UiTheme.TextPrimary;
+                    using (SolidBrush tb = new SolidBrush(itemColor))
+                    {
+                        g.DrawString(lang.GetDisplayName(), itemFont, tb, textRect, sfLeft);
+                    }
+                }
+            }
+        }
+
         private void CopyAndOptionalAutoSave(Bitmap bmp, string tag)
         {
             if (bmp == null) return;
-            try { Clipboard.SetImage(bmp); } catch { }
+            UiTheme.CopyBitmapToClipboard(bmp);
 
             if (_autoSave)
             {
                 string savedPath;
                 if (AppSettings.TryAutoSaveBitmap(bmp, _autoSaveDir, tag, out savedPath))
                 {
-                    NotifyFeedback(string.Format("已复制并自动保存 ({0} × {1})", bmp.Width, bmp.Height), UiTheme.WeChatGreen);
+                    NotifyFeedback(L10n.CopiedAndAutoSaved(bmp.Width, bmp.Height), UiTheme.WeChatGreen);
                 }
                 else
                 {
                     _autoSave = false;
                     SaveCurrentPreferences();
+                    RefreshTrayTextsAndChecks();
                     Invalidate();
-                    NotifyFeedback("已复制（目录不可写，已关自动保存）", UiTheme.AccentRed);
+                    NotifyFeedback(L10n.CopiedButAutoSaveFailed, UiTheme.AccentRed);
                 }
             }
             else
             {
-                NotifyFeedback(string.Format("已复制到剪贴板 ({0} × {1})", bmp.Width, bmp.Height), UiTheme.WeChatGreen);
+                NotifyFeedback(L10n.CopiedToClipboardSize(bmp.Width, bmp.Height), UiTheme.WeChatGreen);
             }
         }
 
@@ -1292,19 +2046,20 @@ namespace SpanShot
                     string savedPath;
                     if (AppSettings.TryAutoSaveBitmap(editor.WorkingBitmap, _autoSaveDir, fileTag, out savedPath))
                     {
-                        NotifyFeedback(editor.ConfirmedCopy ? "已复制并自动保存" : "已自动保存", UiTheme.WeChatGreen);
+                        NotifyFeedback(editor.ConfirmedCopy ? L10n.CopiedAndAutoSavedShort : L10n.AutoSavedShort, UiTheme.WeChatGreen);
                     }
                     else
                     {
                         _autoSave = false;
                         SaveCurrentPreferences();
+                        RefreshTrayTextsAndChecks();
                         Invalidate();
-                        NotifyFeedback("目录不可写，已关闭自动保存", UiTheme.AccentRed);
+                        NotifyFeedback(L10n.DirNotWritableAutoSaveDisabled, UiTheme.AccentRed);
                     }
                 }
                 else if (!editor.ManuallySaved && editor.ConfirmedCopy)
                 {
-                    NotifyFeedback("已复制到剪贴板", UiTheme.WeChatGreen);
+                    NotifyFeedback(L10n.CopiedToClipboardShort, UiTheme.WeChatGreen);
                 }
             }
         }
@@ -1312,11 +2067,11 @@ namespace SpanShot
         private void SaveBitmapDialog(Bitmap bmp, string tag)
         {
             if (bmp == null) return;
-            try { Clipboard.SetImage(bmp); } catch { }
+            UiTheme.CopyBitmapToClipboard(bmp);
 
             using (SaveFileDialog sfd = new SaveFileDialog())
             {
-                sfd.Filter = "PNG 图像 (*.png)|*.png|JPEG 图像 (*.jpg)|*.jpg";
+                sfd.Filter = L10n.SaveFileFilter;
                 sfd.DefaultExt = "png";
                 if (!string.IsNullOrEmpty(_autoSaveDir) && Directory.Exists(_autoSaveDir))
                 {
@@ -1325,18 +2080,18 @@ namespace SpanShot
                 sfd.FileName = string.Format("SpanShot_{0}_{1:yyyyMMdd_HHmmss}.png", tag, DateTime.Now);
                 if (sfd.ShowDialog() == DialogResult.OK)
                 {
-                    ImageFormat fmt = sfd.FileName.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase)
-                        ? ImageFormat.Jpeg : ImageFormat.Png;
-                    bmp.Save(sfd.FileName, fmt);
-                    NotifyFeedback("已保存", UiTheme.WeChatGreen);
+                    UiTheme.SaveBitmapToFile(bmp, sfd.FileName);
+                    NotifyFeedback(L10n.SavedShort, UiTheme.WeChatGreen);
                 }
             }
         }
 
-        private void StartCaptureFlow()
+        private void StartCaptureFlow(CaptureActionMode presetMode = CaptureActionMode.None)
         {
             if (_isCapturing) return;
             _isCapturing = true;
+            _isLanguageMenuOpen = false;
+            _isRecordingHotkey = false;
 
             bool wasNormalVisible = Visible && WindowState != FormWindowState.Minimized;
             _captureWasNormalVisible = wasNormalVisible;
@@ -1352,8 +2107,9 @@ namespace SpanShot
                 Rectangle selectedRect;
                 CaptureActionMode chosenAction;
                 Bitmap inlineAnnotatedBmp = null;
+                bool capturedWithShadow = false;
 
-                using (RegionSelectorForm selector = new RegionSelectorForm(CaptureActionMode.None, Handle))
+                using (RegionSelectorForm selector = new RegionSelectorForm(presetMode, Handle, _windowShadowCapture))
                 {
                     if (selector.ShowDialog() != DialogResult.OK || selector.ChosenAction == CaptureActionMode.None)
                     {
@@ -1362,6 +2118,7 @@ namespace SpanShot
                     selectedRect = selector.SelectedPhysicalRect;
                     chosenAction = selector.ChosenAction;
                     inlineAnnotatedBmp = selector.AnnotatedRegionBitmap;
+                    capturedWithShadow = selector.CapturedWithWindowShadow;
                 }
 
                 if (chosenAction == CaptureActionMode.NormalCopyCompleted)
@@ -1374,7 +2131,7 @@ namespace SpanShot
                         }
                         else
                         {
-                            OpenPreviewAndOptionalAutoSave(inlineAnnotatedBmp, "截图", "Shot");
+                            OpenPreviewAndOptionalAutoSave(inlineAnnotatedBmp, L10n.TitleNormalShot, "Shot");
                         }
                     }
                     return;
@@ -1384,7 +2141,12 @@ namespace SpanShot
                     using (inlineAnnotatedBmp)
                     {
                         CopyAndOptionalAutoSave(inlineAnnotatedBmp, "Shot");
-                        PinWindowForm pin = new PinWindowForm(inlineAnnotatedBmp, selectedRect.Location);
+                        Point pinLoc = capturedWithShadow
+                            ? new Point(
+                                selectedRect.X - UiTheme.S(ScreenCapturer.ShadowPadLeftPt),
+                                selectedRect.Y - UiTheme.S(ScreenCapturer.ShadowPadTopPt))
+                            : selectedRect.Location;
+                        PinWindowForm pin = new PinWindowForm(inlineAnnotatedBmp, pinLoc);
                         pin.Show();
                     }
                     return;
@@ -1440,7 +2202,7 @@ namespace SpanShot
                         {
                             OpenPreviewAndOptionalAutoSave(
                                 stitchedResult,
-                                dir == ScrollDirection.Vertical ? "纵向长截图" : "横向长截图",
+                                dir == ScrollDirection.Vertical ? L10n.TitleVerticalScroll : L10n.TitleHorizontalScroll,
                                 scrollTag);
                         }
                     }
@@ -1474,9 +2236,14 @@ namespace SpanShot
                 if (_brandFont != null) _brandFont.Dispose();
                 if (_actionFont != null) _actionFont.Dispose();
                 if (_hotkeyFont != null) _hotkeyFont.Dispose();
+                if (_hotkeyRecFont != null) _hotkeyRecFont.Dispose();
+                if (_sectionFont != null) _sectionFont.Dispose();
                 if (_optionFont != null) _optionFont.Dispose();
+                if (_hintFont != null) _hintFont.Dispose();
                 if (_subNoteFont != null) _subNoteFont.Dispose();
                 if (_dirBtnFont != null) _dirBtnFont.Dispose();
+                if (_langItemFont != null) _langItemFont.Dispose();
+                if (_langItemBoldFont != null) _langItemBoldFont.Dispose();
             }
             base.Dispose(disposing);
         }

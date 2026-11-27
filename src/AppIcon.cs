@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace SpanShot
 {
@@ -12,30 +13,82 @@ namespace SpanShot
     {
         private static Icon _windowIcon;
         private static Icon _trayIcon;
+        private static bool? _trayIconWasLightTaskbar;
         private static Bitmap _headerLogo;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool DestroyIcon(IntPtr hIcon);
 
         public static Icon GetWindowIcon()
         {
             if (_windowIcon == null)
             {
-                _windowIcon = CreateSingleSizeIcon(32);
+                int sz = 32;
+                try
+                {
+                    sz = Math.Max(32, Math.Min(64, SystemInformation.IconSize.Width));
+                }
+                catch { sz = 32; }
+                _windowIcon = CreateSingleSizeIconFromBitmap(RenderIconBitmap(sz));
             }
             return _windowIcon;
         }
 
         public static Icon GetTrayIcon()
         {
-            if (_trayIcon == null)
+            bool lightTaskbar = IsSystemTaskbarLight();
+            if (_trayIcon == null || !_trayIconWasLightTaskbar.HasValue || _trayIconWasLightTaskbar.Value != lightTaskbar)
             {
+                Icon oldIcon = _trayIcon;
                 int sz = 16;
                 try
                 {
                     sz = Math.Max(16, Math.Min(64, SystemInformation.SmallIconSize.Width));
                 }
                 catch { sz = 16; }
-                _trayIcon = CreateSingleSizeIcon(sz);
+
+                Color strokeColor = lightTaskbar
+                    ? Color.FromArgb(255, 28, 32, 40)
+                    : Color.FromArgb(255, 255, 255, 255);
+
+                using (Bitmap trayBmp = RenderTrayIconBitmap(sz, strokeColor))
+                {
+                    _trayIcon = CreateSingleSizeIconFromBitmap(trayBmp);
+                }
+                _trayIconWasLightTaskbar = lightTaskbar;
+
+                if (oldIcon != null)
+                {
+                    try { oldIcon.Dispose(); } catch { }
+                }
             }
             return _trayIcon;
+        }
+
+        public static bool IsSystemTaskbarLight()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", false))
+                {
+                    if (key != null)
+                    {
+                        object sysVal = key.GetValue("SystemUsesLightTheme");
+                        if (sysVal != null)
+                        {
+                            return Convert.ToInt32(sysVal) != 0;
+                        }
+                        object appVal = key.GetValue("AppsUseLightTheme");
+                        if (appVal != null)
+                        {
+                            return Convert.ToInt32(appVal) != 0;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
 
         public static Bitmap GetHeaderBitmap(int pixelSize)
@@ -44,7 +97,7 @@ namespace SpanShot
             if (_headerLogo == null || _headerLogo.Width != pixelSize)
             {
                 if (_headerLogo != null) _headerLogo.Dispose();
-                _headerLogo = RenderIconBitmap(pixelSize);
+                _headerLogo = RenderIconBitmap(pixelSize, false);
             }
             return _headerLogo;
         }
@@ -52,6 +105,13 @@ namespace SpanShot
         public static Icon CreateSingleSizeIcon(int size)
         {
             using (Bitmap bmp = RenderIconBitmap(size))
+            {
+                return CreateSingleSizeIconFromBitmap(bmp);
+            }
+        }
+
+        private static Icon CreateSingleSizeIconFromBitmap(Bitmap bmp)
+        {
             using (MemoryStream ms = new MemoryStream())
             {
                 WriteIcoWithBitmaps(ms, new Bitmap[] { bmp }, false);
@@ -92,21 +152,128 @@ namespace SpanShot
         }
 
         /// <summary>
-        /// Renders the SpanShot icon: Apple-Blue gradient squircle + screenshot crop brackets + open scissors.
-        /// Tuned across 16px..256px for crisp system tray & desktop rendering.
+        /// Apple's exact 3-Bezier continuous corner curve (superellipse squircle).
+        /// Shared by AppIcon, ScreenCapturer (window shadow mask), and RegionSelectorForm.
         /// </summary>
-        public static Bitmap RenderIconBitmap(int size)
+        public static GraphicsPath CreateContinuousRoundedRectPath(RectangleF rect, float radius)
         {
-            // Supersample small sizes at 4x and downsample with HighQualityBicubic for ultra-clean anti-aliasing
-            int renderSize = size < 64 ? size * 4 : size;
-            using (Bitmap hiRes = RenderCore(renderSize, size <= 24))
+            GraphicsPath path = new GraphicsPath();
+            float minSide = Math.Min(rect.Width, rect.Height);
+            float r = Math.Min(radius, minSide * 0.5f);
+            if (r <= 0.5f)
             {
-                if (renderSize == size)
+                path.AddRectangle(rect);
+                return path;
+            }
+
+            float d0 = Math.Min(minSide * 0.5f, 1.52866483f * r);
+            float c1 = 1.08849296f * r;
+            float c2 = 0.86840694f * r;
+            float p1x = 0.63149379f * r;
+            float p1y = 0.07491139f * r;
+            float c3x = 0.37282383f * r;
+            float c3y = 0.16905956f * r;
+
+            float left = rect.Left;
+            float right = rect.Right;
+            float top = rect.Top;
+            float bottom = rect.Bottom;
+
+            PointF cur = new PointF(left + d0, top);
+
+            // Top edge -> Top-Right corner
+            PointF trStart = new PointF(right - d0, top);
+            if (Math.Abs(trStart.X - cur.X) > 0.01f) path.AddLine(cur, trStart);
+            PointF trP1 = new PointF(right - p1x, top + p1y);
+            PointF trP2 = new PointF(right - p1y, top + p1x);
+            PointF trEnd = new PointF(right, top + d0);
+            path.AddBezier(trStart, new PointF(right - c1, top), new PointF(right - c2, top), trP1);
+            path.AddBezier(trP1, new PointF(right - c3x, top + c3y), new PointF(right - c3y, top + c3x), trP2);
+            path.AddBezier(trP2, new PointF(right, top + c2), new PointF(right, top + c1), trEnd);
+
+            // Right edge -> Bottom-Right corner
+            PointF brStart = new PointF(right, bottom - d0);
+            if (Math.Abs(brStart.Y - trEnd.Y) > 0.01f) path.AddLine(trEnd, brStart);
+            PointF brP1 = new PointF(right - p1y, bottom - p1x);
+            PointF brP2 = new PointF(right - p1x, bottom - p1y);
+            PointF brEnd = new PointF(right - d0, bottom);
+            path.AddBezier(brStart, new PointF(right, bottom - c1), new PointF(right, bottom - c2), brP1);
+            path.AddBezier(brP1, new PointF(right - c3y, bottom - c3x), new PointF(right - c3x, bottom - c3y), brP2);
+            path.AddBezier(brP2, new PointF(right - c2, bottom), new PointF(right - c1, bottom), brEnd);
+
+            // Bottom edge -> Bottom-Left corner
+            PointF blStart = new PointF(left + d0, bottom);
+            if (Math.Abs(blStart.X - brEnd.X) > 0.01f) path.AddLine(brEnd, blStart);
+            PointF blP1 = new PointF(left + p1x, bottom - p1y);
+            PointF blP2 = new PointF(left + p1y, bottom - p1x);
+            PointF blEnd = new PointF(left, bottom - d0);
+            path.AddBezier(blStart, new PointF(left + c1, bottom), new PointF(left + c2, bottom), blP1);
+            path.AddBezier(blP1, new PointF(left + c3x, bottom - c3y), new PointF(left + c3y, bottom - c3x), blP2);
+            path.AddBezier(blP2, new PointF(left, bottom - c2), new PointF(left, bottom - c1), blEnd);
+
+            // Left edge -> Top-Left corner
+            PointF tlStart = new PointF(left, top + d0);
+            if (Math.Abs(tlStart.Y - blEnd.Y) > 0.01f) path.AddLine(blEnd, tlStart);
+            PointF tlP1 = new PointF(left + p1y, top + p1x);
+            PointF tlP2 = new PointF(left + p1x, top + p1y);
+            PointF tlEnd = new PointF(left + d0, top);
+            path.AddBezier(tlStart, new PointF(left, top + c1), new PointF(left, top + c2), tlP1);
+            path.AddBezier(tlP1, new PointF(left + c3y, top + c3x), new PointF(left + c3x, top + c3y), tlP2);
+            path.AddBezier(tlP2, new PointF(left + c2, top), new PointF(left + c1, top), tlEnd);
+
+            path.CloseFigure();
+            return path;
+        }
+
+        /// <summary>
+        /// Renders the 100% transparent-background monochrome tray icon (4 corner brackets + center dot).
+        /// </summary>
+        public static Bitmap RenderTrayIconBitmap(int size, Color strokeColor)
+        {
+            int targetPx = Math.Max(16, size);
+            int renderPx = targetPx < 64 ? targetPx * 4 : targetPx;
+
+            using (Bitmap hiRes = new Bitmap(renderPx, renderPx, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(hiRes))
+                {
+                    g.Clear(Color.Transparent);
+                    g.SmoothingMode = SmoothingMode.HighQuality;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+
+                    float s = renderPx / 100f;
+                    float cMargin = 17.5f;
+                    float cRadius = 10.0f;
+                    float cArm = 21.0f;
+                    float cStroke = 7.6f * s;
+
+                    using (Pen pen = new Pen(strokeColor, cStroke)
+                    {
+                        StartCap = LineCap.Round,
+                        EndCap = LineCap.Round,
+                        LineJoin = LineJoin.Round
+                    })
+                    {
+                        DrawCornerBracket(g, pen, 0f, 0f, s, cMargin, cMargin, 1f, 1f, cArm, cRadius);
+                        DrawCornerBracket(g, pen, 0f, 0f, s, 100f - cMargin, cMargin, -1f, 1f, cArm, cRadius);
+                        DrawCornerBracket(g, pen, 0f, 0f, s, cMargin, 100f - cMargin, 1f, -1f, cArm, cRadius);
+                        DrawCornerBracket(g, pen, 0f, 0f, s, 100f - cMargin, 100f - cMargin, -1f, -1f, cArm, cRadius);
+                    }
+
+                    float dotR = 7.2f * s;
+                    using (SolidBrush brush = new SolidBrush(strokeColor))
+                    {
+                        g.FillEllipse(brush, 50f * s - dotR, 50f * s - dotR, dotR * 2f, dotR * 2f);
+                    }
+                }
+
+                if (renderPx == targetPx)
                 {
                     return (Bitmap)hiRes.Clone();
                 }
 
-                Bitmap target = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+                Bitmap target = new Bitmap(targetPx, targetPx, PixelFormat.Format32bppArgb);
                 using (Graphics g = Graphics.FromImage(target))
                 {
                     g.Clear(Color.Transparent);
@@ -114,13 +281,42 @@ namespace SpanShot
                     g.SmoothingMode = SmoothingMode.HighQuality;
                     g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                     g.CompositingQuality = CompositingQuality.HighQuality;
-                    g.DrawImage(hiRes, new Rectangle(0, 0, size, size));
+                    g.DrawImage(hiRes, new Rectangle(0, 0, targetPx, targetPx));
                 }
                 return target;
             }
         }
 
-        private static Bitmap RenderCore(int size, bool compactTrayMode)
+        /// <summary>
+        /// Renders the v1.2.0 SpanShot application icon:
+        /// Ceramic-white superellipse squircle + ice-blue selection card + Space-Titanium corner brackets + Apple-Blue optical center jewel.
+        /// </summary>
+        public static Bitmap RenderIconBitmap(int size, bool useSystemGridMargin = true)
+        {
+            int targetPx = Math.Max(16, size);
+            int renderSize = targetPx < 64 ? targetPx * 4 : targetPx;
+            using (Bitmap hiRes = RenderCore(renderSize, targetPx <= 24, useSystemGridMargin))
+            {
+                if (renderSize == targetPx)
+                {
+                    return (Bitmap)hiRes.Clone();
+                }
+
+                Bitmap target = new Bitmap(targetPx, targetPx, PixelFormat.Format32bppArgb);
+                using (Graphics g = Graphics.FromImage(target))
+                {
+                    g.Clear(Color.Transparent);
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.SmoothingMode = SmoothingMode.HighQuality;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+                    g.DrawImage(hiRes, new Rectangle(0, 0, targetPx, targetPx));
+                }
+                return target;
+            }
+        }
+
+        private static Bitmap RenderCore(int size, bool compactTrayMode, bool useSystemGridMargin)
         {
             Bitmap bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
             using (Graphics g = Graphics.FromImage(bmp))
@@ -130,213 +326,408 @@ namespace SpanShot
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.CompositingQuality = CompositingQuality.HighQuality;
 
-                float s = size / 100f;
-                float pad = compactTrayMode ? 2.2f * s : 4.5f * s;
+                // Use slightly tighter outer grid padding on Windows (5.8%) so desktop/taskbar icons match native Win11 scale while preserving ambient drop shadow
+                float pad = useSystemGridMargin
+                    ? (size * (compactTrayMode ? 0.035f : 0.062f))
+                    : (size * 0.02f);
                 float badgeSide = size - pad * 2f;
-                float radius = badgeSide * 0.235f;
+                float radius = badgeSide * 0.262f;
                 RectangleF badgeRect = new RectangleF(pad, pad, badgeSide, badgeSide);
+                float bs = badgeSide / 100f;
+                float ox = badgeRect.X;
+                float oy = badgeRect.Y;
 
-                // 1. Vibrant Apple-Blue gradient squircle background
-                using (GraphicsPath badgePath = CreateRoundedRectPathF(badgeRect, radius))
+                using (GraphicsPath badgePath = CreateContinuousRoundedRectPath(badgeRect, radius))
                 {
+                    // 0. Ambient drop shadow under ceramic squircle
+                    if (useSystemGridMargin && size >= 64)
+                    {
+                        DrawSoftShadowLayer(
+                            g, size, size,
+                            delegate(Graphics sg)
+                            {
+                                using (SolidBrush mb = new SolidBrush(Color.White))
+                                {
+                                    sg.FillPath(mb, badgePath);
+                                }
+                            },
+                            size * (9.0f / 1024f),
+                            size * (22.0f / 1024f),
+                            Color.FromArgb(46, 12, 18, 32));
+                    }
+
+                    // 1. Ceramic White continuous squircle base (#FFFFFF -> #FAFBFD -> #F1F4F9)
+                    GraphicsState stBase = g.Save();
+                    g.SetClip(badgePath, CombineMode.Intersect);
                     using (LinearGradientBrush bgBrush = new LinearGradientBrush(
-                        new PointF(pad, pad),
-                        new PointF(pad + badgeSide, pad + badgeSide),
-                        Color.FromArgb(255, 32, 158, 255),
-                        Color.FromArgb(255, 0, 82, 218)))
+                        new PointF(badgeRect.X, badgeRect.Top - 1f),
+                        new PointF(badgeRect.X, badgeRect.Bottom + 1f),
+                        Color.FromArgb(255, 255, 255, 255),
+                        Color.FromArgb(255, 241, 244, 249)))
                     {
                         ColorBlend blend = new ColorBlend(3);
                         blend.Colors = new Color[]
                         {
-                            Color.FromArgb(255, 36, 164, 255), // Luminous sky blue
-                            Color.FromArgb(255, 0, 122, 255),  // Signature #007AFF
-                            Color.FromArgb(255, 0, 78, 210)    // Deep cobalt
+                            Color.FromArgb(255, 255, 255, 255), // #FFFFFF Crisp top ceramic highlight
+                            Color.FromArgb(255, 250, 251, 253), // #FAFBFD Alabaster mid
+                            Color.FromArgb(255, 241, 244, 249)  // #F1F4F9 Subtle cool porcelain base
                         };
-                        blend.Positions = new float[] { 0f, 0.52f, 1f };
+                        blend.Positions = new float[] { 0f, 0.65f, 1f };
                         bgBrush.InterpolationColors = blend;
-                        g.FillPath(bgBrush, badgePath);
+                        g.FillRectangle(bgBrush, badgeRect.X - 2f, badgeRect.Y - 2f, badgeRect.Width + 4f, badgeRect.Height + 4f);
                     }
 
-                    // Subtle top-left gloss highlight & crisp rim
-                    float rimInset = Math.Max(0.5f, 0.7f * s);
-                    RectangleF innerRim = new RectangleF(
-                        badgeRect.X + rimInset,
-                        badgeRect.Y + rimInset,
-                        badgeRect.Width - rimInset * 2f,
-                        badgeRect.Height - rimInset * 2f);
-                    using (GraphicsPath rimPath = CreateRoundedRectPathF(innerRim, Math.Max(1f, radius - rimInset)))
-                    using (LinearGradientBrush rimBrush = new LinearGradientBrush(
-                        new PointF(0, badgeRect.Top),
-                        new PointF(0, badgeRect.Bottom),
-                        Color.FromArgb(55, 255, 255, 255),
-                        Color.FromArgb(22, 0, 18, 55)))
-                    using (Pen rimPen = new Pen(rimBrush, Math.Max(1f, 1.15f * s)))
+                    // Flush hairline border clipped inside badgePath
+                    using (Pen borderPen = new Pen(Color.FromArgb(28, 15, 23, 42), Math.Max(1f, 1.6f * bs)))
                     {
-                        g.DrawPath(rimPen, rimPath);
+                        g.DrawPath(borderPen, badgePath);
+                    }
+                    g.Restore(stBase);
+                }
+
+                // 2. Midground Depth Layer: Translucent Ice-Blue Selection Card (22.5 .. 77.5)
+                float cMargin = compactTrayMode ? 21.0f : 22.5f;
+                float cRadius = 7.5f;
+                float cardSide = (100f - cMargin * 2f) * bs;
+                RectangleF cardRect = new RectangleF(ox + cMargin * bs, oy + cMargin * bs, cardSide, cardSide);
+
+                using (GraphicsPath cardPath = CreateRoundedRectPathF(cardRect, cRadius * bs))
+                {
+                    DrawSoftShadowLayer(
+                        g, size, size,
+                        delegate(Graphics sg)
+                        {
+                            using (SolidBrush mb = new SolidBrush(Color.White))
+                            {
+                                sg.FillPath(mb, cardPath);
+                            }
+                        },
+                        2.5f * bs,
+                        6.5f * bs,
+                        Color.FromArgb(31, 0, 82, 204));
+
+                    GraphicsState stCard = g.Save();
+                    g.SetClip(cardPath, CombineMode.Intersect);
+                    using (LinearGradientBrush cardGrad = new LinearGradientBrush(
+                        new PointF(cardRect.Left - 1f, cardRect.Top - 1f),
+                        new PointF(cardRect.Right + 1f, cardRect.Bottom + 1f),
+                        Color.FromArgb(255, 243, 248, 255),
+                        Color.FromArgb(255, 221, 236, 255)))
+                    {
+                        g.FillRectangle(cardGrad, cardRect.X - 2f, cardRect.Y - 2f, cardRect.Width + 4f, cardRect.Height + 4f);
+                    }
+                    using (Pen cardBorder = new Pen(Color.FromArgb(64, 0, 122, 255), Math.Max(1f, 2.2f * bs)))
+                    {
+                        g.DrawPath(cardBorder, cardPath);
+                    }
+                    g.Restore(stCard);
+                }
+
+                // 3. Foreground Primary Motif: Space-Black / Dark-Titanium Corner Brackets astride card corners
+                float cArm = compactTrayMode ? 17.5f : 17.0f;
+                float cStroke = (compactTrayMode ? 6.8f : 6.2f) * bs;
+
+                DrawSoftShadowLayer(
+                    g, size, size,
+                    delegate(Graphics sg)
+                    {
+                        using (Pen maskPen = new Pen(Color.White, cStroke)
+                        {
+                            StartCap = LineCap.Round,
+                            EndCap = LineCap.Round,
+                            LineJoin = LineJoin.Round
+                        })
+                        {
+                            DrawAllFourBrackets(sg, maskPen, ox, oy, bs, cMargin, cArm, cRadius);
+                        }
+                    },
+                    2.6f * bs,
+                    5.0f * bs,
+                    Color.FromArgb(66, 12, 18, 32));
+
+                float tiTop = oy + (cMargin - 3.5f) * bs;
+                float tiBot = oy + (100f - cMargin + 3.5f) * bs;
+                using (LinearGradientBrush tiGrad = new LinearGradientBrush(
+                    new PointF(ox + 50f * bs, tiTop - 2f),
+                    new PointF(ox + 50f * bs, tiBot + 2f),
+                    Color.FromArgb(255, 60, 66, 80),
+                    Color.FromArgb(255, 17, 20, 26)))
+                {
+                    ColorBlend tiBlend = new ColorBlend(3);
+                    tiBlend.Colors = new Color[]
+                    {
+                        Color.FromArgb(255, 60, 66, 80), // #3C4250 Gunmetal top highlight
+                        Color.FromArgb(255, 31, 35, 44), // #1F232C Anodized carbon mid
+                        Color.FromArgb(255, 17, 20, 26)  // #11141A Deep obsidian base
+                    };
+                    tiBlend.Positions = new float[] { 0f, 0.5f, 1f };
+                    tiGrad.InterpolationColors = tiBlend;
+
+                    using (Pen tiPen = new Pen(tiGrad, cStroke)
+                    {
+                        StartCap = LineCap.Round,
+                        EndCap = LineCap.Round,
+                        LineJoin = LineJoin.Round
+                    })
+                    {
+                        DrawAllFourBrackets(g, tiPen, ox, oy, bs, cMargin, cArm, cRadius);
                     }
                 }
 
-                // 2. Screenshot Viewfinder Corner Brackets (Top-Left, Top-Right, Bottom-Right)
-                float cMargin = compactTrayMode ? 15.5f : 18.0f;
-                float cArm = compactTrayMode ? 12.0f : 12.5f;
-                float cRadius = 3.8f;
-                float cStroke = (compactTrayMode ? 5.5f : 4.6f) * s;
-                Color bracketColor = Color.FromArgb(compactTrayMode ? 235 : 220, 255, 255, 255);
+                // 4. Focal Point Accent: Luminous Apple-Blue Optical Jewel at Center (50, 50)
+                PointF centerPt = new PointF(ox + 50f * bs, oy + 50f * bs);
+                float outerRingR = (compactTrayMode ? 9.0f : 8.5f) * bs;
+                float dotR = (compactTrayMode ? 6.5f : 6.0f) * bs;
+                RectangleF collarRect = new RectangleF(
+                    centerPt.X - outerRingR,
+                    centerPt.Y - outerRingR,
+                    outerRingR * 2f,
+                    outerRingR * 2f);
 
-                using (Pen bracketPen = new Pen(bracketColor, cStroke)
+                DrawSoftShadowLayer(
+                    g, size, size,
+                    delegate(Graphics sg)
+                    {
+                        using (SolidBrush mb = new SolidBrush(Color.White))
+                        {
+                            sg.FillEllipse(mb, collarRect);
+                        }
+                    },
+                    2.4f * bs,
+                    5.5f * bs,
+                    Color.FromArgb(87, 0, 108, 255));
+
+                using (SolidBrush whiteBrush = new SolidBrush(Color.White))
                 {
-                    StartCap = LineCap.Round,
-                    EndCap = LineCap.Round,
-                    LineJoin = LineJoin.Round
-                })
-                {
-                    // Top-Left corner bracket
-                    DrawCornerBracket(g, bracketPen, s, cMargin, cMargin, 1f, 1f, cArm, cRadius);
-                    // Top-Right corner bracket (target of the scissor jaws)
-                    DrawCornerBracket(g, bracketPen, s, 100f - cMargin, cMargin, -1f, 1f, cArm, cRadius);
-                    // Bottom-Right corner bracket
-                    DrawCornerBracket(g, bracketPen, s, 100f - cMargin, 100f - cMargin, -1f, -1f, cArm, cRadius);
+                    g.FillEllipse(whiteBrush, collarRect);
                 }
 
-                // 3. Open Scissors Element (oriented along -45 deg diagonal: handles at bottom-left, blades opening to top-right)
-                float pivotX = 50.2f;
-                float pivotY = 49.8f;
-                float scaleFactor = compactTrayMode ? 1.05f : 1.0f;
+                RectangleF dotRect = new RectangleF(centerPt.X - dotR, centerPt.Y - dotR, dotR * 2f, dotR * 2f);
+                using (GraphicsPath dotPath = new GraphicsPath())
+                {
+                    dotPath.AddEllipse(dotRect);
+                    GraphicsState stDot = g.Save();
+                    g.SetClip(dotPath, CombineMode.Intersect);
+                    using (LinearGradientBrush blueGrad = new LinearGradientBrush(
+                        new PointF(centerPt.X, dotRect.Top - 1f),
+                        new PointF(centerPt.X, dotRect.Bottom + 1f),
+                        Color.FromArgb(255, 58, 170, 255),
+                        Color.FromArgb(255, 0, 81, 204)))
+                    {
+                        ColorBlend blueBlend = new ColorBlend(3);
+                        blueBlend.Colors = new Color[]
+                        {
+                            Color.FromArgb(255, 58, 170, 255), // #3AAAFF Top highlight
+                            Color.FromArgb(255, 0, 122, 255),  // #007AFF Apple Blue
+                            Color.FromArgb(255, 0, 81, 204)    // #0051CC Deep sapphire
+                        };
+                        blueBlend.Positions = new float[] { 0f, 0.55f, 1f };
+                        blueGrad.InterpolationColors = blueBlend;
+                        g.FillRectangle(blueGrad, dotRect.X - 2f, dotRect.Y - 2f, dotRect.Width + 4f, dotRect.Height + 4f);
+                    }
+                    g.Restore(stDot);
+                }
 
-                DrawScissors(g, s, pivotX, pivotY, scaleFactor, compactTrayMode);
+                // Subtle optical lens specular highlight dot at top-left of the blue jewel
+                float specR = 1.45f * bs;
+                using (SolidBrush specBrush = new SolidBrush(Color.FromArgb(173, 255, 255, 255)))
+                {
+                    g.FillEllipse(
+                        specBrush,
+                        centerPt.X - 2.1f * bs - specR,
+                        centerPt.Y - 2.1f * bs - specR,
+                        specR * 2f,
+                        specR * 2f);
+                }
             }
             return bmp;
         }
 
+        private static void DrawAllFourBrackets(
+            Graphics g, Pen pen, float ox, float oy, float s,
+            float cMargin, float cArm, float cRadius)
+        {
+            DrawCornerBracket(g, pen, ox, oy, s, cMargin, cMargin, 1f, 1f, cArm, cRadius);
+            DrawCornerBracket(g, pen, ox, oy, s, 100f - cMargin, cMargin, -1f, 1f, cArm, cRadius);
+            DrawCornerBracket(g, pen, ox, oy, s, cMargin, 100f - cMargin, 1f, -1f, cArm, cRadius);
+            DrawCornerBracket(g, pen, ox, oy, s, 100f - cMargin, 100f - cMargin, -1f, -1f, cArm, cRadius);
+        }
+
         private static void DrawCornerBracket(
-            Graphics g, Pen pen, float s,
+            Graphics g, Pen pen, float ox, float oy, float s,
             float cx, float cy, float dirX, float dirY, float arm, float cornerR)
         {
+            const float kappa = 0.55228475f;
             using (GraphicsPath p = new GraphicsPath())
             {
-                PointF p1 = new PointF((cx + dirX * arm) * s, cy * s);
-                PointF pCorner1 = new PointF((cx + dirX * cornerR) * s, cy * s);
-                PointF pVert = new PointF(cx * s, cy * s);
-                PointF pCorner2 = new PointF(cx * s, (cy + dirY * cornerR) * s);
-                PointF p2 = new PointF(cx * s, (cy + dirY * arm) * s);
+                PointF p1 = new PointF(ox + (cx + dirX * arm) * s, oy + cy * s);
+                PointF pCorner1 = new PointF(ox + (cx + dirX * cornerR) * s, oy + cy * s);
+                PointF pVert = new PointF(ox + cx * s, oy + cy * s);
+                PointF pCorner2 = new PointF(ox + cx * s, oy + (cy + dirY * cornerR) * s);
+                PointF p2 = new PointF(ox + cx * s, oy + (cy + dirY * arm) * s);
+
+                PointF ctrl1 = new PointF(
+                    pCorner1.X + (pVert.X - pCorner1.X) * kappa,
+                    pCorner1.Y + (pVert.Y - pCorner1.Y) * kappa);
+                PointF ctrl2 = new PointF(
+                    pCorner2.X + (pVert.X - pCorner2.X) * kappa,
+                    pCorner2.Y + (pVert.Y - pCorner2.Y) * kappa);
 
                 p.AddLine(p1, pCorner1);
-                p.AddBezier(pCorner1, pVert, pVert, pCorner2);
+                p.AddBezier(pCorner1, ctrl1, ctrl2, pCorner2);
                 p.AddLine(pCorner2, p2);
                 g.DrawPath(pen, p);
             }
         }
 
-        private static void DrawScissors(Graphics g, float s, float px, float py, float k, bool compactTrayMode)
+        private static void DrawSoftShadowLayer(
+            Graphics destG,
+            int canvasW,
+            int canvasH,
+            Action<Graphics> drawWhiteMask,
+            float offsetY,
+            float blurRadius,
+            Color shadowColor)
         {
-            // Local basis around pivot (px, py) pointing toward top-right (-45 degrees)
-            const float invSqrt2 = 0.70710678f;
-            float ux = invSqrt2, uy = -invSqrt2; // Forward toward top-right
-            float vx = invSqrt2, vy = invSqrt2;  // Perpendicular toward bottom-right
-
-            // Draw both symmetric halves (sign = -1: upper-left blade + lower-right ring; sign = +1: lower-right blade + upper-left ring)
-            DrawScissorHalf(g, s, px, py, ux, uy, vx, vy, k, -1f, compactTrayMode);
-            DrawScissorHalf(g, s, px, py, ux, uy, vx, vy, k, +1f, compactTrayMode);
-
-            // Central mechanical pivot screw cutout (deep royal blue dot for unmistakable scissor crossing)
-            float screwR = (compactTrayMode ? 3.1f : 2.7f) * k * s;
-            using (SolidBrush screwBrush = new SolidBrush(Color.FromArgb(255, 0, 88, 218)))
+            using (Bitmap shadowBmp = new Bitmap(canvasW, canvasH, PixelFormat.Format32bppArgb))
             {
-                g.FillEllipse(screwBrush, px * s - screwR, py * s - screwR, screwR * 2f, screwR * 2f);
+                using (Graphics sg = Graphics.FromImage(shadowBmp))
+                {
+                    sg.Clear(Color.Transparent);
+                    sg.SmoothingMode = SmoothingMode.HighQuality;
+                    sg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    sg.TranslateTransform(0f, offsetY);
+                    drawWhiteMask(sg);
+                }
+
+                BlurAndTintAlphaMask(shadowBmp, blurRadius * 0.5f, shadowColor);
+                destG.DrawImageUnscaled(shadowBmp, 0, 0);
             }
         }
 
-        private static void DrawScissorHalf(
-            Graphics g, float s,
-            float px, float py, float ux, float uy, float vx, float vy,
-            float k, float sign, bool compactTrayMode)
+        /// <summary>
+        /// Fast 3-pass separable sliding-window box blur approximating a true 2D Gaussian blur (sigma = blurRadius * 0.5)
+        /// on the alpha channel of <paramref name="bmp"/>, then tints every pixel to <paramref name="tintColor"/>.
+        /// Shared with ScreenCapturer for window drop shadows.
+        /// </summary>
+        internal static unsafe void BlurAndTintAlphaMask(Bitmap bmp, float sigma, Color tintColor)
         {
-            // Jaw half-opening angle: 22 degrees
-            float alpha = 22.0f * (float)(Math.PI / 180.0) * sign;
-            float cosA = (float)Math.Cos(alpha);
-            float sinA = (float)Math.Sin(alpha);
+            int w = bmp.Width;
+            int h = bmp.Height;
+            if (w <= 0 || h <= 0) return;
 
-            // Blade forward unit vector D and outward normal N (pointing away from inner cutting gap)
-            float dx = cosA * ux + sinA * vx;
-            float dy = cosA * uy + sinA * vy;
-            float nx = sign * (-sinA * ux + cosA * vx);
-            float ny = sign * (-sinA * uy + cosA * vy);
+            int boxR = Math.Max(0, (int)Math.Round(sigma * 1.15f));
+            BitmapData bd = bmp.LockBits(
+                new Rectangle(0, 0, w, h),
+                ImageLockMode.ReadWrite,
+                PixelFormat.Format32bppArgb);
 
-            // Tapered blade polygon/Bezier in normalized units
-            float tipDist = 33.5f * k;
-            float backDist = -5.5f * k;
-            float bladeWidth = (compactTrayMode ? 8.6f : 7.8f) * k;
-
-            // Cutting edge sits slightly across the centerline (-1.2) so the two blades overlap cleanly at the pivot
-            float innerOffset = -1.3f * k;
-
-            PointF innerBack = ToScreen(s, px, py, dx, dy, nx, ny, backDist, innerOffset);
-            PointF tip = ToScreen(s, px, py, dx, dy, nx, ny, tipDist, innerOffset + 0.3f * k);
-            PointF outerCtrl1 = ToScreen(s, px, py, dx, dy, nx, ny, tipDist * 0.72f, innerOffset + bladeWidth * 0.72f);
-            PointF outerCtrl2 = ToScreen(s, px, py, dx, dy, nx, ny, tipDist * 0.25f, innerOffset + bladeWidth * 1.02f);
-            PointF outerBack = ToScreen(s, px, py, dx, dy, nx, ny, backDist, innerOffset + bladeWidth * 0.78f);
-
-            using (GraphicsPath bladePath = new GraphicsPath())
+            try
             {
-                bladePath.AddLine(innerBack, tip);
-                bladePath.AddBezier(tip, outerCtrl1, outerCtrl2, outerBack);
-                bladePath.CloseFigure();
-                using (SolidBrush whiteBrush = new SolidBrush(Color.White))
+                byte* scan0 = (byte*)bd.Scan0;
+                int stride = bd.Stride;
+                byte[] alphaA = new byte[w * h];
+                byte[] alphaB = new byte[w * h];
+
+                for (int y = 0; y < h; y++)
                 {
-                    g.FillPath(whiteBrush, bladePath);
+                    byte* row = scan0 + y * stride;
+                    int rowOff = y * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        alphaA[rowOff + x] = row[x * 4 + 3];
+                    }
+                }
+
+                if (boxR >= 1)
+                {
+                    for (int pass = 0; pass < 3; pass++)
+                    {
+                        BoxBlurHorizontal(alphaA, alphaB, w, h, boxR);
+                        BoxBlurVertical(alphaB, alphaA, w, h, boxR);
+                    }
+                }
+
+                byte r = tintColor.R;
+                byte g = tintColor.G;
+                byte b = tintColor.B;
+                int maxAlpha = tintColor.A;
+
+                for (int y = 0; y < h; y++)
+                {
+                    byte* row = scan0 + y * stride;
+                    int rowOff = y * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int a = (alphaA[rowOff + x] * maxAlpha + 127) / 255;
+                        if (a <= 0)
+                        {
+                            row[x * 4 + 0] = 0;
+                            row[x * 4 + 1] = 0;
+                            row[x * 4 + 2] = 0;
+                            row[x * 4 + 3] = 0;
+                        }
+                        else
+                        {
+                            row[x * 4 + 0] = b;
+                            row[x * 4 + 1] = g;
+                            row[x * 4 + 2] = r;
+                            row[x * 4 + 3] = (byte)(a > 255 ? 255 : a);
+                        }
+                    }
                 }
             }
-
-            // Shank connecting pivot smoothly to the opposite-side finger ring (-sign in V)
-            float ringU = -20.5f * k;
-            float ringV = -sign * 13.8f * k;
-            float ringCenterX = (px + ringU * ux + ringV * vx) * s;
-            float ringCenterY = (py + ringU * uy + ringV * vy) * s;
-
-            float ringOuterR = (compactTrayMode ? 11.2f : 10.6f) * k * s;
-            float ringStroke = (compactTrayMode ? 5.6f : 5.0f) * k * s;
-            float ringMidR = ringOuterR - ringStroke * 0.5f;
-
-            // Shank from pivot neck to tangent side of finger ring
-            PointF shankStart = new PointF(
-                (px - 2.0f * k * dx) * s,
-                (py - 2.0f * k * dy) * s);
-            PointF shankMid = new PointF(
-                (px + (-10.5f * k) * ux + (-sign * 5.8f * k) * vx) * s,
-                (py + (-10.5f * k) * uy + (-sign * 5.8f * k) * vy) * s);
-            PointF shankEnd = new PointF(
-                (px + (-15.0f * k) * ux + (-sign * 10.5f * k) * vx) * s,
-                (py + (-15.0f * k) * uy + (-sign * 10.5f * k) * vy) * s);
-
-            using (Pen shankPen = new Pen(Color.White, (compactTrayMode ? 5.8f : 5.2f) * k * s)
+            finally
             {
-                StartCap = LineCap.Round,
-                EndCap = LineCap.Round,
-                LineJoin = LineJoin.Round
-            })
-            {
-                g.DrawBezier(shankPen, shankStart, shankMid, shankMid, shankEnd);
-            }
-
-            // Crisp circular finger loop
-            using (Pen ringPen = new Pen(Color.White, ringStroke))
-            {
-                g.DrawEllipse(ringPen,
-                    ringCenterX - ringMidR,
-                    ringCenterY - ringMidR,
-                    ringMidR * 2f,
-                    ringMidR * 2f);
+                bmp.UnlockBits(bd);
             }
         }
 
-        private static PointF ToScreen(
-            float s, float px, float py,
-            float dx, float dy, float nx, float ny,
-            float along, float perp)
+        private static void BoxBlurHorizontal(byte[] src, byte[] dst, int w, int h, int r)
         {
-            return new PointF(
-                (px + along * dx + perp * nx) * s,
-                (py + along * dy + perp * ny) * s);
+            int diam = r * 2 + 1;
+            for (int y = 0; y < h; y++)
+            {
+                int rowOff = y * w;
+                int sum = src[rowOff] * (r + 1);
+                for (int ix = 1; ix <= r; ix++)
+                {
+                    sum += src[rowOff + (ix < w ? ix : w - 1)];
+                }
+
+                for (int x = 0; x < w; x++)
+                {
+                    dst[rowOff + x] = (byte)((sum + (diam >> 1)) / diam);
+                    int removeIdx = x - r;
+                    int addIdx = x + r + 1;
+                    byte removeVal = src[rowOff + (removeIdx < 0 ? 0 : removeIdx)];
+                    byte addVal = src[rowOff + (addIdx >= w ? w - 1 : addIdx)];
+                    sum += addVal - removeVal;
+                }
+            }
+        }
+
+        private static void BoxBlurVertical(byte[] src, byte[] dst, int w, int h, int r)
+        {
+            int diam = r * 2 + 1;
+            for (int x = 0; x < w; x++)
+            {
+                int sum = src[x] * (r + 1);
+                for (int iy = 1; iy <= r; iy++)
+                {
+                    sum += src[(iy < h ? iy : h - 1) * w + x];
+                }
+
+                for (int y = 0; y < h; y++)
+                {
+                    dst[y * w + x] = (byte)((sum + (diam >> 1)) / diam);
+                    int removeIdx = y - r;
+                    int addIdx = y + r + 1;
+                    byte removeVal = src[(removeIdx < 0 ? 0 : removeIdx) * w + x];
+                    byte addVal = src[(addIdx >= h ? h - 1 : addIdx) * w + x];
+                    sum += addVal - removeVal;
+                }
+            }
         }
 
         private static GraphicsPath CreateRoundedRectPathF(RectangleF rect, float radius)

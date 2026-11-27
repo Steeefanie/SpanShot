@@ -51,7 +51,7 @@ namespace SpanShot
                     }
                 }
                 catch { }
-                return "1.1.0";
+                return "1.2.0";
             }
         }
 
@@ -104,14 +104,14 @@ namespace SpanShot
 
                 if (string.IsNullOrEmpty(json))
                 {
-                    errorMessage = "GitHub 响应为空，点击重试";
+                    errorMessage = L10n.UpdateNetworkFailedNotice;
                     return false;
                 }
 
                 string tagName = ExtractTopLevelJsonString(json, "tag_name");
                 if (string.IsNullOrEmpty(tagName))
                 {
-                    errorMessage = "暂未找到已发布版本";
+                    errorMessage = L10n.UpdateNoReleaseNotice;
                     return false;
                 }
 
@@ -169,11 +169,11 @@ namespace SpanShot
                 HttpWebResponse httpResp = wex.Response as HttpWebResponse;
                 if (httpResp != null && httpResp.StatusCode == HttpStatusCode.Forbidden)
                 {
-                    errorMessage = "请求频率受限，请稍后重试";
+                    errorMessage = L10n.UpdateRateLimitedNotice;
                 }
                 else
                 {
-                    errorMessage = "连接 GitHub 失败，点击重试";
+                    errorMessage = L10n.UpdateNetworkFailedNotice;
                 }
                 return false;
             }
@@ -184,7 +184,7 @@ namespace SpanShot
                     errorMessage = null;
                     return true;
                 }
-                errorMessage = "检查更新异常，点击重试";
+                errorMessage = L10n.CheckUpdateFailedNotice;
                 return false;
             }
         }
@@ -361,7 +361,7 @@ namespace SpanShot
             errorMessage = null;
             if (info == null || string.IsNullOrEmpty(info.WindowsDownloadUrl))
             {
-                errorMessage = "暂未包含 Windows 安装包";
+                errorMessage = L10n.UpdateNoAssetNotice;
                 return false;
             }
 
@@ -370,7 +370,7 @@ namespace SpanShot
             string currentFileName = Path.GetFileName(currentExe);
             if (string.IsNullOrEmpty(currentDir))
             {
-                errorMessage = "无法解析当前程序目录";
+                errorMessage = L10n.UpdateDownloadFailedNotice;
                 return false;
             }
 
@@ -379,7 +379,7 @@ namespace SpanShot
             if (!AppSettings.ValidateWritableFolder(currentDir, out writeErr))
             {
                 permissionDenied = true;
-                errorMessage = "目录无写入权限，点击前往下载";
+                errorMessage = L10n.UpdateDirNotWritableNotice;
                 return false;
             }
 
@@ -443,7 +443,7 @@ namespace SpanShot
                 if (!fi.Exists || fi.Length < 32768)
                 {
                     if (File.Exists(downloadTempPath)) File.Delete(downloadTempPath);
-                    errorMessage = "下载的安装包不完整，已取消替换";
+                    errorMessage = L10n.UpdateCorruptNotice;
                     return false;
                 }
 
@@ -452,7 +452,7 @@ namespace SpanShot
                 {
                     if (checkFs.Read(header, 0, 2) != 2 || header[0] != 0x4D || header[1] != 0x5A)
                     {
-                        errorMessage = "下载的文件不是有效的可执行程序，已取消替换";
+                        errorMessage = L10n.UpdateCorruptNotice;
                         return false;
                     }
                 }
@@ -519,7 +519,7 @@ namespace SpanShot
             catch
             {
                 try { if (File.Exists(downloadTempPath)) File.Delete(downloadTempPath); } catch { }
-                errorMessage = "拉取更新失败，点击重试";
+                errorMessage = L10n.UpdateDownloadFailedNotice;
                 return false;
             }
         }

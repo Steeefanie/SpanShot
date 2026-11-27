@@ -475,15 +475,17 @@ namespace SpanShot
             }
 
             int pad = UiTheme.S(8);
-            string title = _direction == ScrollDirection.Vertical ? "纵向长截图" : "横向长截图";
-            using (StringFormat sfLeft = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center })
-            using (StringFormat sfRight = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center })
+            string title = _direction == ScrollDirection.Vertical ? L10n.TitleVerticalScroll : L10n.TitleHorizontalScroll;
+            using (StringFormat sfLeft = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter })
+            using (StringFormat sfRight = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
             using (SolidBrush titleBrush = new SolidBrush(UiTheme.TextPrimary))
             using (SolidBrush subBrush = new SolidBrush(UiTheme.TextSecondary))
             {
-                Rectangle headerInner = new Rectangle(pad, 0, Width - pad * 2, UiTheme.S(32));
-                g.DrawString(title, _titleFont, titleBrush, headerInner, sfLeft);
-                g.DrawString(_dimensionText, _dimFont, subBrush, headerInner, sfRight);
+                int dimW = (int)Math.Ceiling(g.MeasureString(_dimensionText, _dimFont).Width) + UiTheme.S(6);
+                Rectangle titleRect = new Rectangle(pad, 0, Math.Max(UiTheme.S(60), Width - pad * 2 - dimW), UiTheme.S(32));
+                Rectangle dimRect = new Rectangle(pad, 0, Width - pad * 2, UiTheme.S(32));
+                g.DrawString(title, _titleFont, titleBrush, titleRect, sfLeft);
+                g.DrawString(_dimensionText, _dimFont, subBrush, dimRect, sfRight);
             }
 
             using (SolidBrush canvasBg = new SolidBrush(UiTheme.CanvasBg))
@@ -501,7 +503,7 @@ namespace SpanShot
             }
 
             UiTheme.DrawPillButton(g, _btnAutoToggleRect,
-                _autoScrolling ? "暂停" : "自动滚动",
+                _autoScrolling ? L10n.BtnPauseScroll : L10n.BtnAutoScroll,
                 _autoScrolling ? UiTheme.AccentOrange : UiTheme.BgPill,
                 _btnAutoToggleRect.Contains(_mousePos), false, 3, _btnFont,
                 _autoScrolling ? Color.Black : UiTheme.TextPrimary);
@@ -515,7 +517,7 @@ namespace SpanShot
             }
             UiTheme.DrawIconClose(g, _btnCancelRect, _btnCancelRect.Contains(_mousePos) ? UiTheme.AccentRed : UiTheme.TextSecondary);
 
-            UiTheme.DrawPillButton(g, _btnFinishRect, "完成",
+            UiTheme.DrawPillButton(g, _btnFinishRect, L10n.BtnDone,
                 UiTheme.WeChatGreen, _btnFinishRect.Contains(_mousePos), false, 3, _btnFont, Color.White);
         }
 

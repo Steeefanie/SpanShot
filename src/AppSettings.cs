@@ -1,30 +1,66 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
 namespace SpanShot
 {
+    internal sealed class UserPreferences
+    {
+        public bool KeepInBackground;
+        public bool WindowShadowCapture;
+        public bool QuickCopyOnly;
+        public bool AutoSave;
+        public string AutoSaveDir;
+        public AppLanguage Language;
+        public uint HotkeyModifiers;
+        public uint HotkeyVk;
+        public string HotkeyDisplay;
+
+        public UserPreferences()
+        {
+            KeepInBackground = true;
+            WindowShadowCapture = true;
+            QuickCopyOnly = false;
+            AutoSave = false;
+            AutoSaveDir = string.Empty;
+            Language = AppLanguageExtensions.DetectSystemDefault();
+            HotkeyModifiers = NativeMethods.MOD_ALT;
+            HotkeyVk = NativeMethods.VK_A;
+            HotkeyDisplay = "Alt + A";
+        }
+    }
+
     internal static class AppSettings
     {
         private const string AppSettingsKeyPath = @"Software\SpanShot";
         private const string StartupRunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string AppValueName = "SpanShot";
 
-        public static void LoadPreferences(
-            out bool keepInBackground,
-            out bool quickCopyOnly,
-            out bool autoSave,
-            out string autoSaveDir)
+        public static string SettingsFilePath
         {
-            keepInBackground = true;
-            quickCopyOnly = false;
-            autoSave = false;
-            autoSaveDir = string.Empty;
+            get
+            {
+                string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                if (string.IsNullOrEmpty(appData))
+                {
+                    appData = Path.GetTempPath();
+                }
+                return Path.Combine(Path.Combine(appData, "SpanShot"), "settings.ini");
+            }
+        }
 
+        public static UserPreferences LoadAllPreferences()
+        {
+            UserPreferences prefs = new UserPreferences();
+            bool loadedFromIni = false;
+
+            // 1. Read legacy/synced Registry values first as baseline fallback
             try
             {
                 using (RegistryKey key = Registry.CurrentUser.OpenSubKey(AppSettingsKeyPath, false))
@@ -32,42 +68,247 @@ namespace SpanShot
                     if (key != null)
                     {
                         object keepVal = key.GetValue("KeepInBackground");
-                        if (keepVal != null)
-                        {
-                            keepInBackground = Convert.ToInt32(keepVal) != 0;
-                        }
+                        if (keepVal != null) prefs.KeepInBackground = Convert.ToInt32(keepVal) != 0;
+
+                        object shadowVal = key.GetValue("WindowShadowCapture");
+                        if (shadowVal != null) prefs.WindowShadowCapture = Convert.ToInt32(shadowVal) != 0;
 
                         object quickVal = key.GetValue("QuickCopyOnly");
-                        if (quickVal != null)
-                        {
-                            quickCopyOnly = Convert.ToInt32(quickVal) != 0;
-                        }
+                        if (quickVal != null) prefs.QuickCopyOnly = Convert.ToInt32(quickVal) != 0;
 
                         object dirVal = key.GetValue("AutoSaveDir");
-                        if (dirVal is string)
-                        {
-                            autoSaveDir = ((string)dirVal).Trim();
-                        }
+                        if (dirVal is string) prefs.AutoSaveDir = ((string)dirVal).Trim();
 
                         object autoSaveVal = key.GetValue("AutoSave");
-                        if (autoSaveVal != null)
+                        if (autoSaveVal != null) prefs.AutoSave = Convert.ToInt32(autoSaveVal) != 0;
+
+                        object langVal = key.GetValue("Language");
+                        if (langVal is string)
                         {
-                            autoSave = Convert.ToInt32(autoSaveVal) != 0;
+                            AppLanguage? parsedLang = AppLanguageExtensions.FromCode((string)langVal);
+                            if (parsedLang.HasValue) prefs.Language = parsedLang.Value;
+                        }
+
+                        object modVal = key.GetValue("HotkeyModifiers");
+                        object vkVal = key.GetValue("HotkeyVk");
+                        object dispVal = key.GetValue("HotkeyDisplay");
+                        if (modVal != null && vkVal != null && dispVal is string && ((string)dispVal).Trim().Length > 0)
+                        {
+                            uint mod = (uint)Convert.ToInt32(modVal);
+                            uint vk = (uint)Convert.ToInt32(vkVal);
+                            if (mod != 0 && vk != 0)
+                            {
+                                prefs.HotkeyModifiers = mod;
+                                prefs.HotkeyVk = vk;
+                                prefs.HotkeyDisplay = ((string)dispVal).Trim();
+                            }
                         }
                     }
                 }
             }
             catch { }
 
-            // Enforce invariant on load: autoSave can only remain enabled if folder is chosen and writable
-            if (autoSave)
+            // 2. Read settings.ini (primary v1.2.0 cross-platform config format)
+            try
             {
-                string err;
-                if (!ValidateWritableFolder(autoSaveDir, out err))
+                string iniPath = SettingsFilePath;
+                if (File.Exists(iniPath))
                 {
-                    autoSave = false;
+                    string[] lines = File.ReadAllLines(iniPath, Encoding.UTF8);
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string line = lines[i].Trim();
+                        if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
+                        int eqIdx = line.IndexOf('=');
+                        if (eqIdx <= 0) continue;
+
+                        string k = line.Substring(0, eqIdx).Trim();
+                        string v = line.Substring(eqIdx + 1).Trim();
+                        loadedFromIni = true;
+
+                        if (string.Equals(k, "keep_in_background", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prefs.KeepInBackground = ParseIniBool(v, prefs.KeepInBackground);
+                        }
+                        else if (string.Equals(k, "window_shadow_capture", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prefs.WindowShadowCapture = ParseIniBool(v, prefs.WindowShadowCapture);
+                        }
+                        else if (string.Equals(k, "quick_copy_only", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prefs.QuickCopyOnly = ParseIniBool(v, prefs.QuickCopyOnly);
+                        }
+                        else if (string.Equals(k, "auto_save", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prefs.AutoSave = ParseIniBool(v, prefs.AutoSave);
+                        }
+                        else if (string.Equals(k, "auto_save_dir", StringComparison.OrdinalIgnoreCase))
+                        {
+                            prefs.AutoSaveDir = v;
+                        }
+                        else if (string.Equals(k, "language", StringComparison.OrdinalIgnoreCase))
+                        {
+                            AppLanguage? parsedLang = AppLanguageExtensions.FromCode(v);
+                            if (parsedLang.HasValue) prefs.Language = parsedLang.Value;
+                        }
+                        else if (string.Equals(k, "hotkey_modifiers", StringComparison.OrdinalIgnoreCase))
+                        {
+                            uint mod;
+                            if (uint.TryParse(v, out mod) && mod != 0) prefs.HotkeyModifiers = mod;
+                        }
+                        else if (string.Equals(k, "hotkey_vk", StringComparison.OrdinalIgnoreCase))
+                        {
+                            uint vk;
+                            if (uint.TryParse(v, out vk) && vk != 0) prefs.HotkeyVk = vk;
+                        }
+                        else if (string.Equals(k, "hotkey_display", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (v.Length > 0) prefs.HotkeyDisplay = v;
+                        }
+                    }
                 }
             }
+            catch { }
+
+            L10n.SetLanguage(prefs.Language, false);
+
+            // Enforce invariant on load: autoSave can only remain enabled if folder is chosen and writable
+            if (prefs.AutoSave)
+            {
+                string err;
+                if (!ValidateWritableFolder(prefs.AutoSaveDir, out err))
+                {
+                    prefs.AutoSave = false;
+                }
+            }
+
+            if (!loadedFromIni)
+            {
+                SaveAllPreferences(prefs);
+            }
+
+            return prefs;
+        }
+
+        private static bool ParseIniBool(string val, bool fallback)
+        {
+            if (string.IsNullOrEmpty(val)) return fallback;
+            if (string.Equals(val, "true", StringComparison.OrdinalIgnoreCase) || val == "1") return true;
+            if (string.Equals(val, "false", StringComparison.OrdinalIgnoreCase) || val == "0") return false;
+            return fallback;
+        }
+
+        public static void SaveAllPreferences(UserPreferences prefs)
+        {
+            if (prefs == null) return;
+
+            try
+            {
+                string iniPath = SettingsFilePath;
+                string dir = Path.GetDirectoryName(iniPath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("keep_in_background=" + (prefs.KeepInBackground ? "true" : "false"));
+                sb.AppendLine("window_shadow_capture=" + (prefs.WindowShadowCapture ? "true" : "false"));
+                sb.AppendLine("quick_copy_only=" + (prefs.QuickCopyOnly ? "true" : "false"));
+                sb.AppendLine("auto_save=" + (prefs.AutoSave ? "true" : "false"));
+                sb.AppendLine("auto_save_dir=" + (prefs.AutoSaveDir ?? string.Empty));
+                sb.AppendLine("language=" + prefs.Language.ToCode());
+                sb.AppendLine("hotkey_modifiers=" + prefs.HotkeyModifiers);
+                sb.AppendLine("hotkey_vk=" + prefs.HotkeyVk);
+                sb.AppendLine("hotkey_display=" + (prefs.HotkeyDisplay ?? "Alt + A"));
+
+                File.WriteAllText(iniPath, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(AppSettingsKeyPath))
+                {
+                    if (key != null)
+                    {
+                        key.SetValue("KeepInBackground", prefs.KeepInBackground ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("WindowShadowCapture", prefs.WindowShadowCapture ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("QuickCopyOnly", prefs.QuickCopyOnly ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("AutoSave", prefs.AutoSave ? 1 : 0, RegistryValueKind.DWord);
+                        key.SetValue("AutoSaveDir", prefs.AutoSaveDir ?? string.Empty, RegistryValueKind.String);
+                        key.SetValue("Language", prefs.Language.ToCode(), RegistryValueKind.String);
+                        key.SetValue("HotkeyModifiers", (int)prefs.HotkeyModifiers, RegistryValueKind.DWord);
+                        key.SetValue("HotkeyVk", (int)prefs.HotkeyVk, RegistryValueKind.DWord);
+                        key.SetValue("HotkeyDisplay", prefs.HotkeyDisplay ?? "Alt + A", RegistryValueKind.String);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static void SaveLanguagePreference(AppLanguage lang)
+        {
+            try
+            {
+                string iniPath = SettingsFilePath;
+                Dictionary<string, string> kv = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                List<string> keyOrder = new List<string>();
+                if (File.Exists(iniPath))
+                {
+                    string[] lines = File.ReadAllLines(iniPath, Encoding.UTF8);
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string line = lines[i].Trim();
+                        if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
+                        int eqIdx = line.IndexOf('=');
+                        if (eqIdx <= 0) continue;
+                        string k = line.Substring(0, eqIdx).Trim();
+                        string v = line.Substring(eqIdx + 1).Trim();
+                        if (!kv.ContainsKey(k)) keyOrder.Add(k);
+                        kv[k] = v;
+                    }
+                }
+                if (!kv.ContainsKey("language")) keyOrder.Add("language");
+                kv["language"] = lang.ToCode();
+
+                string dir = Path.GetDirectoryName(iniPath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < keyOrder.Count; i++)
+                {
+                    string k = keyOrder[i];
+                    sb.AppendLine(k + "=" + kv[k]);
+                }
+                File.WriteAllText(iniPath, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(AppSettingsKeyPath))
+                {
+                    if (key != null)
+                    {
+                        key.SetValue("Language", lang.ToCode(), RegistryValueKind.String);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static void LoadPreferences(
+            out bool keepInBackground,
+            out bool quickCopyOnly,
+            out bool autoSave,
+            out string autoSaveDir)
+        {
+            UserPreferences prefs = LoadAllPreferences();
+            keepInBackground = prefs.KeepInBackground;
+            quickCopyOnly = prefs.QuickCopyOnly;
+            autoSave = prefs.AutoSave;
+            autoSaveDir = prefs.AutoSaveDir;
         }
 
         public static void SavePreferences(
@@ -76,20 +317,12 @@ namespace SpanShot
             bool autoSave,
             string autoSaveDir)
         {
-            try
-            {
-                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(AppSettingsKeyPath))
-                {
-                    if (key != null)
-                    {
-                        key.SetValue("KeepInBackground", keepInBackground ? 1 : 0, RegistryValueKind.DWord);
-                        key.SetValue("QuickCopyOnly", quickCopyOnly ? 1 : 0, RegistryValueKind.DWord);
-                        key.SetValue("AutoSave", autoSave ? 1 : 0, RegistryValueKind.DWord);
-                        key.SetValue("AutoSaveDir", autoSaveDir ?? string.Empty, RegistryValueKind.String);
-                    }
-                }
-            }
-            catch { }
+            UserPreferences prefs = LoadAllPreferences();
+            prefs.KeepInBackground = keepInBackground;
+            prefs.QuickCopyOnly = quickCopyOnly;
+            prefs.AutoSave = autoSave;
+            prefs.AutoSaveDir = autoSaveDir ?? string.Empty;
+            SaveAllPreferences(prefs);
         }
 
         /// <summary>
@@ -101,7 +334,7 @@ namespace SpanShot
             errorMessage = null;
             if (string.IsNullOrEmpty(folderPath) || folderPath.Trim().Length == 0)
             {
-                errorMessage = "请先选择自动保存文件夹";
+                errorMessage = L10n.DirNotFoundNotice;
                 return false;
             }
 
@@ -112,13 +345,13 @@ namespace SpanShot
             }
             catch
             {
-                errorMessage = "文件夹路径格式无效，请重新选择";
+                errorMessage = L10n.DirNotFoundNotice;
                 return false;
             }
 
             if (!Directory.Exists(normalized))
             {
-                errorMessage = "所选文件夹不存在，请重新选择";
+                errorMessage = L10n.DirNotFoundNotice;
                 return false;
             }
 
@@ -138,12 +371,12 @@ namespace SpanShot
             }
             catch (UnauthorizedAccessException)
             {
-                errorMessage = "该文件夹无写入权限，请重选";
+                errorMessage = L10n.ChosenDirNotWritableNotice;
                 return false;
             }
             catch
             {
-                errorMessage = "该文件夹不可写入，请重选";
+                errorMessage = L10n.ChosenDirNotWritableNotice;
                 return false;
             }
             finally
@@ -207,7 +440,7 @@ namespace SpanShot
             // Fallback to classic FolderBrowserDialog
             using (FolderBrowserDialog fbd = new FolderBrowserDialog())
             {
-                fbd.Description = title ?? "选择自动保存文件夹";
+                fbd.Description = title ?? L10n.FolderPickerTitle;
                 fbd.ShowNewFolderButton = true;
                 if (!string.IsNullOrEmpty(initialFolder) && Directory.Exists(initialFolder))
                 {
