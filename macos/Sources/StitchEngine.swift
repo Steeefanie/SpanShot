@@ -61,6 +61,7 @@ public final class StitchEngine {
 
     private var _crossDimension: Int = 0
     private var _primaryFrameDimension: Int = 0
+    private var _pxScale: Int = 1
     private var _globalOffset: Int = 0
     private var _totalCanvasLength: Int = 0
     private var _frameCount: Int = 0
@@ -71,11 +72,18 @@ public final class StitchEngine {
     private var _lastUnmatchedFrame: NormalizedFrame?
     private var _lastUnmatchedBitmap: RawBitmap?
 
+    // 2D viewport-fixed overlay detection (floating FABs, "scroll to bottom" buttons, sticky headers/footers, mid-screen widgets)
+    private var _staticMap: ViewportStaticMap?
+    private var _staticAnchorBitmap: RawBitmap?
+    private var _staticAnchorGlobalOffset: Int = 0
+
     private struct CanvasStrip {
         var globalStart: Int
         var length: Int
         var bitmap: RawBitmap
         var srcOffset: Int
+        var frameGlobalOffset: Int
+        var isOwnedMutable: Bool
     }
 
     private struct HistorySnapshot {
@@ -85,6 +93,402 @@ public final class StitchEngine {
         var totalCanvasLengthBefore: Int
         var frameCountBefore: Int
         var prevBitmapClone: RawBitmap
+    }
+
+    /// 2D block-level viewport static overlay detector.
+    /// Identifies ANY viewport-fixed UI (partial-width floating buttons like "scroll to bottom ↓" / "back to top ↑",
+    /// floating top pills, mid-screen FABs, translucent frosted navbars, padded sticky footers/input boxes) by detecting
+    /// blocks that remain stationary across scroll frames (`stayDiff` small) while differing from rigidly scrolled content (`moveDiff` large).
+    internal final class ViewportStaticMap {
+        let direction: ScrollDirection
+        let primaryLen: Int
+        let crossLen: Int
+        let pxScale: Int
+        let blockSize: Int
+        let gridP: Int
+        let gridC: Int
+
+        var staticScore: [Int8]
+        var laneHasScrolling: [Bool]
+        var lanePatchable: [Bool]
+        var confirmedRaw: [Bool]
+        var dilatedMask: [Bool]
+        var effectiveMask: [Bool]
+        var primaryOverlayCount: [Int]
+        private var updateCount: Int = 0
+        private(set) var hasConfirmedOverlays: Bool = false
+        private(set) var overlayHeadPx: Int = 0
+        private(set) var overlayTailPx: Int = 0
+
+        init(direction: ScrollDirection, primaryLen: Int, crossLen: Int, pxScale: Int) {
+            self.direction = direction
+            self.primaryLen = primaryLen
+            self.crossLen = crossLen
+            self.pxScale = max(1, pxScale)
+            self.blockSize = 8 * self.pxScale
+            self.gridP = max(1, (primaryLen + self.blockSize - 1) / self.blockSize)
+            self.gridC = max(1, (crossLen + self.blockSize - 1) / self.blockSize)
+
+            let total = self.gridP * self.gridC
+            self.staticScore = Array(repeating: 0, count: total)
+            self.laneHasScrolling = Array(repeating: false, count: self.gridC)
+            self.lanePatchable = Array(repeating: false, count: self.gridC)
+            self.confirmedRaw = Array(repeating: false, count: total)
+            self.dilatedMask = Array(repeating: false, count: total)
+            self.effectiveMask = Array(repeating: false, count: total)
+            self.primaryOverlayCount = Array(repeating: 0, count: self.gridP)
+        }
+
+        @inline(__always)
+        func isEffectiveOverlay(bp: Int, bc: Int) -> Bool {
+            guard bp >= 0 && bp < gridP && bc >= 0 && bc < gridC else { return false }
+            return effectiveMask[bp * gridC + bc]
+        }
+
+        /// Checks whether pixel span `[pStart ..< pEnd)` along primary axis at cross block `bc` is completely free of static overlays.
+        @inline(__always)
+        func isPrimarySpanClean(pStart: Int, pEnd: Int, bc: Int) -> Bool {
+            guard bc >= 0 && bc < gridC else { return false }
+            let bp0 = max(0, pStart / blockSize)
+            let bp1 = min(gridP - 1, max(bp0, (pEnd - 1) / blockSize))
+            for bp in bp0...bp1 {
+                if effectiveMask[bp * gridC + bc] { return false }
+            }
+            return true
+        }
+
+        /// Updates 2D block static/scrolling evidence from a confirmed scroll pair `(refBmp, currBmp)` separated by `delta > 0`.
+        /// Guards counterpart lookups against known sticky head/tail, trailing scrollbars, and already-confirmed static blocks
+        /// AND distinguishes proven moving counterparts (`stayCounterpart >= 10` or two-sided agreement) from one-sided echoes.
+        func update(refBmp: RawBitmap, currBmp: RawBitmap, delta: Int, knownHead: Int, knownTail: Int) {
+            guard delta >= 5 && delta < primaryLen else { return }
+
+            let ptrRef = UnsafePointer(refBmp.pixels)
+            let ptrCurr = UnsafePointer(currBmp.pixels)
+            let strideRef = refBmp.stride
+            let strideCurr = currBmp.stride
+            let bSize = blockSize
+            let sampleStep = max(1, bSize / 4) // 4x4 grid = 16 samples per 8x8pt block
+            let isVert = (direction == .vertical)
+
+            // Guard counterpart lookups away from sticky headers/footers and trailing borders/scrollbars
+            // so static chrome never casts phantom echoes into scrolling body regions.
+            let minCounterpartP = max(knownHead, 4 * pxScale)
+            let maxCounterpartP = primaryLen - max(knownTail, 14 * pxScale)
+
+            @inline(__always)
+            func maxRGBDiff(_ a: UnsafePointer<UInt8>, _ b: UnsafePointer<UInt8>) -> Int {
+                let db = abs(Int(a[0]) - Int(b[0]))
+                let dg = abs(Int(a[1]) - Int(b[1]))
+                let dr = abs(Int(a[2]) - Int(b[2]))
+                return max(db, max(dg, dr))
+            }
+
+            // Snapshot prior confirmed mask & high-score blocks so counterpart checks don't depend on loop order
+            let priorConfirmed = confirmedRaw
+            let priorScores = staticScore
+
+            for bp in 0..<gridP {
+                let p0 = bp * bSize
+                let p1 = min(primaryLen, p0 + bSize)
+                for bc in 0..<gridC {
+                    let c0 = bc * bSize
+                    let c1 = min(crossLen, c0 + bSize)
+
+                    var provenStatic = 0
+                    var softStatic = 0
+                    var unprovenStatic = 0
+                    var scrollCount = 0
+                    var subtleScrollCount = 0
+
+                    var p = p0 + (sampleStep >> 1)
+                    while p < p1 {
+                        let pBwd = p - delta
+                        let pFwd = p + delta
+                        var canBwd = pBwd >= minCounterpartP
+                        if canBwd {
+                            let bwdIdx = (pBwd / bSize) * gridC + bc
+                            if priorConfirmed[bwdIdx] || priorScores[bwdIdx] >= 3 {
+                                canBwd = false
+                            }
+                        }
+                        var canFwd = pFwd < maxCounterpartP
+                        if canFwd {
+                            let fwdIdx = (pFwd / bSize) * gridC + bc
+                            if priorConfirmed[fwdIdx] || priorScores[fwdIdx] >= 3 {
+                                canFwd = false
+                            }
+                        }
+
+                        if canBwd || canFwd {
+                            var c = c0 + (sampleStep >> 1)
+                            while c < c1 {
+                                let refOff = isVert ? (p * strideRef + c * 4) : (c * strideRef + p * 4)
+                                let currOff = isVert ? (p * strideCurr + c * 4) : (c * strideCurr + p * 4)
+                                let refPx = ptrRef + refOff
+                                let currPx = ptrCurr + currOff
+
+                                let stay = maxRGBDiff(refPx, currPx)
+                                var move = Int.max
+
+                                if canBwd {
+                                    let bwdCurrOff = isVert ? (pBwd * strideCurr + c * 4) : (c * strideCurr + pBwd * 4)
+                                    let dBwd = maxRGBDiff(refPx, ptrCurr + bwdCurrOff)
+                                    if dBwd < move { move = dBwd }
+                                }
+                                if canFwd {
+                                    let fwdRefOff = isVert ? (pFwd * strideRef + c * 4) : (c * strideRef + pFwd * 4)
+                                    let dFwd = maxRGBDiff(currPx, ptrRef + fwdRefOff)
+                                    if dFwd < move { move = dFwd }
+                                }
+
+                                if stay <= 10 && move >= 18 && move >= stay * 2 + 10 {
+                                    // Two-sided agreement OR lazily-verified moving counterpart eliminates single-frame phantom echoes
+                                    var proven = (canBwd && canFwd)
+                                    if !proven && canBwd {
+                                        let bwdRefOff = isVert ? (pBwd * strideRef + c * 4) : (c * strideRef + pBwd * 4)
+                                        let bwdCurrOff = isVert ? (pBwd * strideCurr + c * 4) : (c * strideCurr + pBwd * 4)
+                                        if maxRGBDiff(ptrRef + bwdRefOff, ptrCurr + bwdCurrOff) >= 10 { proven = true }
+                                    }
+                                    if !proven && canFwd {
+                                        let fwdRefOff = isVert ? (pFwd * strideRef + c * 4) : (c * strideRef + pFwd * 4)
+                                        let fwdCurrOff = isVert ? (pFwd * strideCurr + c * 4) : (c * strideCurr + pFwd * 4)
+                                        if maxRGBDiff(ptrRef + fwdRefOff, ptrCurr + fwdCurrOff) >= 10 { proven = true }
+                                    }
+                                    if proven {
+                                        provenStatic += 1
+                                    } else {
+                                        unprovenStatic += 1
+                                    }
+                                } else if stay <= 22 && move >= 30 && move >= stay * 2 + 12 {
+                                    var proven = (canBwd && canFwd)
+                                    if !proven && canBwd {
+                                        let bwdRefOff = isVert ? (pBwd * strideRef + c * 4) : (c * strideRef + pBwd * 4)
+                                        let bwdCurrOff = isVert ? (pBwd * strideCurr + c * 4) : (c * strideCurr + pBwd * 4)
+                                        if maxRGBDiff(ptrRef + bwdRefOff, ptrCurr + bwdCurrOff) >= 12 { proven = true }
+                                    }
+                                    if !proven && canFwd {
+                                        let fwdRefOff = isVert ? (pFwd * strideRef + c * 4) : (c * strideRef + pFwd * 4)
+                                        let fwdCurrOff = isVert ? (pFwd * strideCurr + c * 4) : (c * strideCurr + pFwd * 4)
+                                        if maxRGBDiff(ptrRef + fwdRefOff, ptrCurr + fwdCurrOff) >= 12 { proven = true }
+                                    }
+                                    if proven {
+                                        softStatic += 1
+                                    } else {
+                                        unprovenStatic += 1
+                                    }
+                                } else if move <= 10 && stay >= 16 && stay >= move * 2 + 8 {
+                                    scrollCount += 1
+                                } else if move <= 4 && stay >= 7 && stay >= move * 2 + 4 {
+                                    subtleScrollCount += 1
+                                }
+                                c += sampleStep
+                            }
+                        }
+                        p += sampleStep
+                    }
+
+                    let idx = bp * gridC + bc
+                    if provenStatic >= 6 && scrollCount == 0 {
+                        // Crystal-clear proven static block (confirms immediately even before large first-frame jump)
+                        staticScore[idx] = min(12, staticScore[idx] + 4)
+                    } else if provenStatic >= 3 && scrollCount <= 2 {
+                        staticScore[idx] = min(12, staticScore[idx] + 3)
+                    } else if (provenStatic + softStatic) >= 4 && provenStatic >= 1 && scrollCount <= 2 {
+                        staticScore[idx] = min(12, staticScore[idx] + 2)
+                    } else if (provenStatic + softStatic + unprovenStatic) >= 4 && scrollCount <= 1 {
+                        // Unproven one-sided evidence requires 4 consistent hits at the same (bp, bc)
+                        staticScore[idx] = min(12, staticScore[idx] + 1)
+                    } else if scrollCount >= 3 && provenStatic <= 1 {
+                        staticScore[idx] = max(-3, staticScore[idx] - 3)
+                        laneHasScrolling[bc] = true
+                    } else if subtleScrollCount >= 4 && provenStatic == 0 && unprovenStatic == 0 {
+                        laneHasScrolling[bc] = true
+                    }
+                }
+            }
+
+            updateCount += 1
+            rebuildMasks(knownHead: knownHead, knownTail: knownTail)
+        }
+
+        private func rebuildMasks(knownHead: Int, knownTail: Int) {
+            let total = gridP * gridC
+
+            // 1. Prune isolated 1-block coincidences; require score >= 4 (with neighbor >= 2) or >= 6 solo
+            for bp in 0..<gridP {
+                let rowOff = bp * gridC
+                for bc in 0..<gridC {
+                    let idx = rowOff + bc
+                    let sc = staticScore[idx]
+                    if sc >= 6 {
+                        confirmedRaw[idx] = true
+                    } else if sc >= 4 {
+                        var hasNbr = false
+                        let pLo = max(0, bp - 1)
+                        let pHi = min(gridP - 1, bp + 1)
+                        let cLo = max(0, bc - 1)
+                        let cHi = min(gridC - 1, bc + 1)
+                        outer: for np in pLo...pHi {
+                            let nOff = np * gridC
+                            for nc in cLo...cHi {
+                                if np == bp && nc == bc { continue }
+                                if staticScore[nOff + nc] >= 2 {
+                                    hasNbr = true
+                                    break outer
+                                }
+                            }
+                        }
+                        confirmedRaw[idx] = hasNbr
+                    } else {
+                        confirmedRaw[idx] = false
+                    }
+                }
+            }
+
+            // 2. Interior hole-fill (up to 4-block interior span) so white-on-white bordered circular buttons
+            //    (e.g. a white circular "↓" scroll-to-bottom button) become one solid mask without leaking outward.
+            var closed = confirmedRaw
+            for bp in 0..<gridP {
+                let rowOff = bp * gridC
+                for bc in 0..<gridC {
+                    let idx = rowOff + bc
+                    if closed[idx] { continue }
+                    var hasL = false, hasR = false, hasU = false, hasD = false
+                    let maxGap = 4
+                    for d in 1...maxGap {
+                        if !hasL && bc - d >= 0 && confirmedRaw[rowOff + bc - d] { hasL = true }
+                        if !hasR && bc + d < gridC && confirmedRaw[rowOff + bc + d] { hasR = true }
+                        if !hasU && bp - d >= 0 && confirmedRaw[(bp - d) * gridC + bc] { hasU = true }
+                        if !hasD && bp + d < gridP && confirmedRaw[(bp + d) * gridC + bc] { hasD = true }
+                    }
+                    if hasL && hasR && hasU && hasD {
+                        closed[idx] = true
+                    }
+                }
+            }
+
+            // 3. 1-block dilation to cleanly include soft drop shadows and anti-aliased borders around floating buttons
+            for i in 0..<total { dilatedMask[i] = false }
+            for bp in 0..<gridP {
+                let rowOff = bp * gridC
+                for bc in 0..<gridC {
+                    if !closed[rowOff + bc] { continue }
+                    let pLo = max(0, bp - 1)
+                    let pHi = min(gridP - 1, bp + 1)
+                    let cLo = max(0, bc - 1)
+                    let cHi = min(gridC - 1, bc + 1)
+                    for np in pLo...pHi {
+                        let nOff = np * gridC
+                        for nc in cLo...cHi {
+                            dilatedMask[nOff + nc] = true
+                        }
+                    }
+                }
+            }
+
+            // 4. Determine which cross-axis lanes are patchable:
+            //    - Any lane with observed scrolling content (`laneHasScrolling`), OR
+            //    - Any clean/white margin band containing at most 1-2 compact floating buttons (<= 30% body density, <= 2 clusters),
+            //      while preserving contiguous static sidebars/toolbars (e.g. Slack/Notion channel lists with >= 3 items or > 30% density).
+            let leadIgnoreCols = (4 * pxScale) / blockSize
+            let trailIgnoreCols = max(1, (14 * pxScale + blockSize - 1) / blockSize)
+            let cStart = min(gridC, max(0, leadIgnoreCols))
+            let cEnd = max(cStart, gridC - trailIgnoreCols)
+
+            let bodyBpStart = min(gridP, max(0, (knownHead + blockSize - 1) / blockSize))
+            let bodyBpEnd = max(bodyBpStart, gridP - max(0, (knownTail + blockSize - 1) / blockSize))
+            let bodyBlocks = max(1, bodyBpEnd - bodyBpStart)
+
+            for bc in 0..<gridC {
+                lanePatchable[bc] = false
+            }
+
+            var bc = cStart
+            while bc < cEnd {
+                if laneHasScrolling[bc] {
+                    lanePatchable[bc] = true
+                    bc += 1
+                    continue
+                }
+                // Group contiguous non-scrolling columns into a single band so an entire static sidebar
+                // (including its quieter trailing margin columns) is preserved as one unit.
+                let bandStart = bc
+                while bc < cEnd && !laneHasScrolling[bc] {
+                    bc += 1
+                }
+                let bandEnd = bc
+
+                var isStaticSidebarBand = false
+                var colHasCompactWidget = Array(repeating: false, count: bandEnd - bandStart)
+
+                for col in bandStart..<bandEnd {
+                    var bodyClosed = 0
+                    var runCount = 0
+                    var inRun = false
+                    if bodyBpStart < bodyBpEnd {
+                        for bp in bodyBpStart..<bodyBpEnd {
+                            if closed[bp * gridC + col] {
+                                bodyClosed += 1
+                                if !inRun {
+                                    runCount += 1
+                                    inRun = true
+                                }
+                            } else {
+                                inRun = false
+                            }
+                        }
+                    }
+                    if runCount >= 3 || bodyClosed * 100 > bodyBlocks * 30 {
+                        isStaticSidebarBand = true
+                        break
+                    }
+                    if bodyClosed > 0 {
+                        colHasCompactWidget[col - bandStart] = true
+                    }
+                }
+
+                if !isStaticSidebarBand && updateCount >= 2 {
+                    for col in bandStart..<bandEnd {
+                        if colHasCompactWidget[col - bandStart] {
+                            lanePatchable[col] = true
+                        }
+                    }
+                }
+            }
+
+            // 5. Build effectiveMask & compute safe head/tail boundaries
+            var anyEffective = false
+            var headPx = 0
+            var tailPx = 0
+            let maxHeadBlocks = (gridP * 28) / 100
+            let minTailBlock = (gridP * 70) / 100
+
+            for bp in 0..<gridP {
+                var cnt = 0
+                let rowOff = bp * gridC
+                for bc in 0..<gridC {
+                    let eff = dilatedMask[rowOff + bc] && lanePatchable[bc]
+                    effectiveMask[rowOff + bc] = eff
+                    if eff {
+                        cnt += 1
+                        anyEffective = true
+                    }
+                }
+                primaryOverlayCount[bp] = cnt
+                if cnt > 0 {
+                    if bp < maxHeadBlocks {
+                        headPx = max(headPx, min(primaryLen, (bp + 1) * blockSize))
+                    } else if bp >= minTailBlock {
+                        tailPx = max(tailPx, primaryLen - bp * blockSize)
+                    }
+                }
+            }
+
+            hasConfirmedOverlays = anyEffective
+            overlayHeadPx = headPx
+            overlayTailPx = tailPx
+        }
     }
 
     /// Precomputed active bin indices split into band0 (<= midBin) and band1 (> midBin).
@@ -255,10 +659,14 @@ public final class StitchEngine {
         _globalOffset = 0
         _totalCanvasLength = 0
         _frameCount = 0
+        _pxScale = 1
         _runningStickyHead = 0
         _runningStickyTail = 0
         _runningCrossMask = nil
         _consecutiveLowConfidence = 0
+        _staticMap = nil
+        _staticAnchorBitmap = nil
+        _staticAnchorGlobalOffset = 0
         clearLastUnmatched()
     }
 
@@ -284,28 +692,45 @@ public final class StitchEngine {
         _totalCanvasLength = snap.totalCanvasLengthBefore
         _frameCount = snap.frameCountBefore
 
+        if _staticAnchorGlobalOffset > snap.globalOffsetBefore {
+            _staticAnchorBitmap = snap.prevBitmapClone
+            _staticAnchorGlobalOffset = snap.globalOffsetBefore
+        }
+
         _prevBitmap = snap.prevBitmapClone
-        _prevFrame = Self.ExtractNormalizedFrame(bmp: snap.prevBitmapClone, direction: _direction)
+        _prevFrame = Self.ExtractNormalizedFrame(bmp: snap.prevBitmapClone, direction: _direction, pxScale: _pxScale)
         return true
     }
 
     public func pushFrame(_ frame: RawBitmap) -> StitchResult {
-        let norm = Self.ExtractNormalizedFrame(bmp: frame, direction: _direction)
+        let pxScale = max(1, Int(frame.scaleFactor.rounded()))
+        let norm = Self.ExtractNormalizedFrame(bmp: frame, direction: _direction, pxScale: pxScale)
 
         guard let prevFrame = _prevFrame, let prevBitmap = _prevBitmap else {
             _prevFrame = norm
             _prevBitmap = frame
             _primaryFrameDimension = norm.primaryLen
             _crossDimension = norm.crossLen
+            _pxScale = pxScale
             _globalOffset = 0
             _totalCanvasLength = norm.primaryLen
             _frameCount = 1
+            _staticMap = ViewportStaticMap(
+                direction: _direction,
+                primaryLen: norm.primaryLen,
+                crossLen: norm.crossLen,
+                pxScale: pxScale
+            )
+            _staticAnchorBitmap = frame
+            _staticAnchorGlobalOffset = 0
 
             _strips.append(CanvasStrip(
                 globalStart: 0,
                 length: norm.primaryLen,
                 bitmap: frame,
-                srcOffset: 0
+                srcOffset: 0,
+                frameGlobalOffset: 0,
+                isOwnedMutable: false
             ))
 
             return StitchResult(
@@ -364,33 +789,50 @@ public final class StitchEngine {
 
         // 3. Strict Sticky Header / Frozen Left Column (up to 68% of frame!) & Sticky Footer detection
         let maxHead = (norm.primaryLen * 68) / 100
-        let maxTail = (norm.primaryLen * 28) / 100
+        let maxTail = (norm.primaryLen * 32) / 100
 
-        let detectedHead = Self.DetectStickyHeadStrict(prev: prevFrame, curr: norm, maxHead: maxHead, crossMask: initialCrossMask)
-        let detectedTail = Self.DetectStickyTailStrict(prev: prevFrame, curr: norm, maxTail: maxTail, crossMask: initialCrossMask)
+        let detectedHead = Self.DetectStickyHeadStrict(prev: prevFrame, curr: norm, maxHead: maxHead, crossMask: initialCrossMask, pxScale: _pxScale)
+        let detectedTail = Self.DetectStickyTailStrict(prev: prevFrame, curr: norm, maxTail: maxTail, crossMask: initialCrossMask, pxScale: _pxScale)
+
+        let prevOvHead = _staticMap?.overlayHeadPx ?? 0
+        let prevOvTail = _staticMap?.overlayTailPx ?? 0
 
         var candidateStickyHead = _runningStickyHead
-        if candidateStickyHead == 0 && detectedHead >= 16 {
+        let minHeadPx = 16 * _pxScale
+        if candidateStickyHead == 0 && detectedHead >= minHeadPx {
             candidateStickyHead = detectedHead
-        } else if candidateStickyHead > 0 && detectedHead >= 16 {
+        } else if candidateStickyHead > 0 && detectedHead >= minHeadPx {
             if detectedHead < candidateStickyHead {
-                candidateStickyHead = detectedHead
-            } else if _frameCount <= 2 && detectedHead > candidateStickyHead {
+                // Prevent a single blank frame from permanently collapsing a corroborated sticky header
+                if prevOvHead < candidateStickyHead - (12 * _pxScale) {
+                    candidateStickyHead = detectedHead
+                }
+            } else if (_frameCount <= 2 || prevOvHead >= detectedHead - (12 * _pxScale)) && detectedHead > candidateStickyHead {
                 candidateStickyHead = detectedHead
             }
         }
 
         var candidateStickyTail = _runningStickyTail
-        if detectedTail >= 8 {
-            if candidateStickyTail == 0 || detectedTail < candidateStickyTail || abs(detectedTail - candidateStickyTail) <= 30 {
+        let minTailPx = 8 * _pxScale
+        if detectedTail >= minTailPx {
+            if candidateStickyTail == 0 || detectedTail < candidateStickyTail || abs(detectedTail - candidateStickyTail) <= 30 * _pxScale {
                 candidateStickyTail = candidateStickyTail == 0 ? detectedTail : min(candidateStickyTail, detectedTail)
-            } else if _frameCount <= 2 && detectedTail > candidateStickyTail {
+            } else if (_frameCount <= 2 || prevOvTail >= detectedTail - (12 * _pxScale)) && detectedTail > candidateStickyTail {
                 candidateStickyTail = detectedTail
             }
         }
 
-        var activeStart = min(maxHead, max(4, candidateStickyHead + (candidateStickyHead > 0 ? 4 : 0)))
-        var activeEnd = norm.primaryLen - min(maxTail, max(4, candidateStickyTail + (candidateStickyTail > 0 ? 4 : 0)))
+        var activeStart = min(maxHead, max(4 * _pxScale, candidateStickyHead + (candidateStickyHead > 0 ? 4 * _pxScale : 0)))
+        var activeEnd = norm.primaryLen - min(maxTail, max(4 * _pxScale, candidateStickyTail + (candidateStickyTail > 0 ? 4 * _pxScale : 0)))
+        // Exclude confirmed floating top/bottom overlays from matching window only when ample clean body remains
+        let ovCapHead = (norm.primaryLen * 24) / 100
+        let ovCapTail = (norm.primaryLen * 28) / 100
+        let ovAwareStart = max(activeStart, min(ovCapHead, prevOvHead))
+        let ovAwareEnd = min(activeEnd, norm.primaryLen - min(ovCapTail, prevOvTail))
+        if ovAwareEnd - ovAwareStart >= max(120, (norm.primaryLen * 45) / 100) {
+            activeStart = ovAwareStart
+            activeEnd = ovAwareEnd
+        }
         var activeLen = activeEnd - activeStart
 
         if activeLen < 40 {
@@ -482,8 +924,9 @@ public final class StitchEngine {
                 )
 
                 if bridgeMatched && bridgeDelta >= minDelta && bridgeScore >= 0.78 {
-                    let safeRight = prevFrame.primaryLen - (prevFrame.primaryLen >= 200 ? 24 : 6)
-                    let bridgeCut = min(activeEnd, safeRight)
+                    let safeRight = prevFrame.primaryLen - (prevFrame.primaryLen >= 200 * _pxScale ? 24 * _pxScale : 6 * _pxScale)
+                    let ovTailLim = prevFrame.primaryLen - (_staticMap?.overlayTailPx ?? 0)
+                    let bridgeCut = min(min(activeEnd, safeRight), ovTailLim > activeStart + 20 ? ovTailLim : safeRight)
                     let bridgeConfirmedEnd = _globalOffset + bridgeCut
                     var bridgeCopyLen = lastUnmatchedFrame.primaryLen - activeStart
                     if bridgeConfirmedEnd + bridgeCopyLen > Self.MAX_CANVAS_LENGTH {
@@ -492,16 +935,21 @@ public final class StitchEngine {
 
                     if bridgeCopyLen > 0 {
                         TrimStripsBeyond(confirmedEnd: bridgeConfirmedEnd)
+                        let bridgeGlobalOffset = bridgeConfirmedEnd - activeStart
                         _strips.append(CanvasStrip(
                             globalStart: bridgeConfirmedEnd,
                             length: bridgeCopyLen,
                             bitmap: lastUnmatchedBitmap,
-                            srcOffset: activeStart
+                            srcOffset: activeStart,
+                            frameGlobalOffset: bridgeGlobalOffset,
+                            isOwnedMutable: false
                         ))
-                        _globalOffset = bridgeConfirmedEnd - activeStart
+                        _globalOffset = bridgeGlobalOffset
                         _totalCanvasLength = bridgeConfirmedEnd + bridgeCopyLen
                         _frameCount += 1
-                        compactFinalizedStripIfNeeded()
+                        _staticAnchorBitmap = lastUnmatchedBitmap
+                        _staticAnchorGlobalOffset = bridgeGlobalOffset
+                        compactFinalizedStrips(currentGlobalOffset: bridgeGlobalOffset)
                     }
 
                     _prevBitmap = lastUnmatchedBitmap
@@ -536,6 +984,28 @@ public final class StitchEngine {
 
         let currentPrevFrame = _prevFrame!
         let currentPrevBitmap = _prevBitmap!
+        let oldGlobalOffset = _globalOffset
+        let newGlobalOffset = oldGlobalOffset + bestDelta
+
+        // 4b. Update 2D viewport static-overlay map BEFORE seam selection & compositing!
+        // Updating against both prevBitmap (immediate detection on large steps) and _staticAnchorBitmap
+        // (multi-frame detection across 30fps micro-steps) catches bottom "scroll to bottom" buttons,
+        // top floating pills, mid-screen FABs, and padded sticky footers cleanly.
+        if let sMap = _staticMap {
+            let mapKnownHead = max(activeStart, candidateStickyHead)
+            let mapKnownTail = max(norm.primaryLen - activeEnd, candidateStickyTail)
+            sMap.update(refBmp: currentPrevBitmap, currBmp: frame, delta: bestDelta, knownHead: mapKnownHead, knownTail: mapKnownTail)
+            if let anchorBmp = _staticAnchorBitmap {
+                let anchorDelta = newGlobalOffset - _staticAnchorGlobalOffset
+                if anchorDelta > bestDelta && anchorDelta >= 24 * _pxScale && anchorDelta < (norm.primaryLen * 75) / 100 {
+                    sMap.update(refBmp: anchorBmp, currBmp: frame, delta: anchorDelta, knownHead: mapKnownHead, knownTail: mapKnownTail)
+                }
+                if anchorDelta >= max(140 * _pxScale, norm.primaryLen / 3) {
+                    _staticAnchorBitmap = frame
+                    _staticAnchorGlobalOffset = newGlobalOffset
+                }
+            }
+        }
 
         _consecutiveLowConfidence = 0
         clearLastUnmatched()
@@ -552,18 +1022,36 @@ public final class StitchEngine {
             }
         }
 
-        // 5. Minimum-Energy Seam Selection (FindCleanSeamSlice)
+        // Compute overlay-safe seam range so 1D seam cuts stay strictly above bottom floating buttons
+        // and strictly below top floating bars/headers whenever overlap permits.
+        var seamActiveStart = activeStart
+        var seamActiveEnd = activeEnd
+        if let sMap = _staticMap, sMap.hasConfirmedOverlays {
+            let safeTop = max(activeStart, sMap.overlayHeadPx)
+            let safeBot = min(activeEnd, norm.primaryLen - sMap.overlayTailPx)
+            if safeBot > safeTop + bestDelta + 8 {
+                seamActiveStart = safeTop
+                seamActiveEnd = safeBot
+            } else if safeBot > activeStart + bestDelta + 8 {
+                seamActiveEnd = safeBot
+            } else if activeEnd > safeTop + bestDelta + 8 {
+                seamActiveStart = safeTop
+            }
+        }
+
+        // 5. Minimum-Energy, Overlay-Aware Seam Selection (FindCleanSeamSlice)
         let cleanCutInPrev = Self.FindCleanSeamSlice(
             prev: currentPrevFrame,
             curr: norm,
-            activeStart: activeStart,
-            activeEnd: activeEnd,
+            activeStart: seamActiveStart,
+            activeEnd: seamActiveEnd,
             delta: bestDelta,
-            crossMask: activeCrossMask
+            crossMask: activeCrossMask,
+            pxScale: _pxScale,
+            staticMap: _staticMap
         )
 
-        let confirmedEnd = _globalOffset + cleanCutInPrev
-        let newGlobalOffset = _globalOffset + bestDelta
+        let confirmedEnd = oldGlobalOffset + cleanCutInPrev
         var srcStartInCurr = confirmedEnd - newGlobalOffset
 
         if srcStartInCurr < 0 { srcStartInCurr = 0 }
@@ -578,7 +1066,7 @@ public final class StitchEngine {
                 _undoStack.append(HistorySnapshot(
                     stripCountBefore: _strips.count,
                     lastStripLengthBefore: _strips[_strips.count - 1].length,
-                    globalOffsetBefore: _globalOffset,
+                    globalOffsetBefore: oldGlobalOffset,
                     totalCanvasLengthBefore: _totalCanvasLength,
                     frameCountBefore: _frameCount,
                     prevBitmapClone: currentPrevBitmap
@@ -591,13 +1079,26 @@ public final class StitchEngine {
                 globalStart: confirmedEnd,
                 length: copyLen,
                 bitmap: frame,
-                srcOffset: srcStartInCurr
+                srcOffset: srcStartInCurr,
+                frameGlobalOffset: newGlobalOffset,
+                isOwnedMutable: false
             ))
 
             _globalOffset = newGlobalOffset
             _totalCanvasLength = confirmedEnd + copyLen
             _frameCount += 1
-            compactFinalizedStripIfNeeded()
+
+            // 6. Bidirectional 2D Clean-Frame Patching:
+            //    Erases mid-screen floating buttons, delayed-appear "back to top" buttons, and any overlay
+            //    blocks left on earlier strips by back-patching with clean unoccluded pixels from overlapping frames.
+            patchStaticOverlays(
+                prevBitmap: currentPrevBitmap,
+                prevGlobalOffset: oldGlobalOffset,
+                currBitmap: frame,
+                currGlobalOffset: newGlobalOffset
+            )
+
+            compactFinalizedStrips(currentGlobalOffset: newGlobalOffset)
         }
 
         _prevBitmap = frame
@@ -614,36 +1115,235 @@ public final class StitchEngine {
         )
     }
 
-    /// Crops finalized older strips down to only their visible slice so long Retina captures
-    /// use ~10x less RAM and avoid macOS memory-compression stalls, while keeping undo 100% intact.
-    private func compactFinalizedStripIfNeeded() {
-        let candidateIdx = _strips.count - 5
-        guard candidateIdx >= 0 else { return }
+    /// Ensures strip `idx` has a privately owned mutable bitmap before in-place 2D overlay patching
+    /// so `_prevBitmap` and `_undoStack` snapshots are never mutated.
+    private func ensureStripMutable(_ idx: Int) {
+        guard !_strips[idx].isOwnedMutable else { return }
+        _strips[idx].bitmap = _strips[idx].bitmap.clone()
+        _strips[idx].isOwnedMutable = true
+    }
 
-        let strip = _strips[candidateIdx]
-        var neededLen = strip.length
-        for snap in _undoStack where snap.stripCountBefore - 1 == candidateIdx {
-            if snap.lastStripLengthBefore > neededLen {
-                neededLen = snap.lastStripLengthBefore
+    /// Replaces occluded 2D static-overlay blocks on overlapping strips with real unoccluded pixels
+    /// from the clean counterpart frame (both backward into earlier strips and forward into the new strip).
+    private func patchStaticOverlays(
+        prevBitmap: RawBitmap,
+        prevGlobalOffset: Int,
+        currBitmap: RawBitmap,
+        currGlobalOffset: Int
+    ) {
+        guard let sMap = _staticMap, sMap.hasConfirmedOverlays, !_strips.isEmpty else { return }
+        let bSize = sMap.blockSize
+        let primaryLen = _primaryFrameDimension
+        let crossLen = _crossDimension
+        let lastStripIdx = _strips.count - 1
+
+        // 1. Backward patch: current frame's unoccluded regions clean earlier overlapping strips
+        //    (erases bottom floating buttons from earlier frames / delayed detections / mid-screen FABs)
+        let currEndGlobal = currGlobalOffset + primaryLen
+        var idx = lastStripIdx - 1
+        var checked = 0
+        while idx >= 0 && checked < 24 {
+            let strip = _strips[idx]
+            let stripEnd = strip.globalStart + strip.length
+            if stripEnd <= currGlobalOffset { break } // Older strips do not overlap curr
+            checked += 1
+
+            let ovStart = max(strip.globalStart, currGlobalOffset)
+            let ovEnd = min(stripEnd, currEndGlobal)
+            if ovStart < ovEnd {
+                let sLocalP0 = ovStart - strip.frameGlobalOffset
+                let sLocalP1 = ovEnd - strip.frameGlobalOffset
+                let bpStart = max(0, sLocalP0 / bSize)
+                let bpEnd = min(sMap.gridP - 1, max(bpStart, (sLocalP1 - 1) / bSize))
+
+                for bpS in bpStart...bpEnd {
+                    if sMap.primaryOverlayCount[bpS] == 0 { continue }
+                    let gP0 = max(ovStart, strip.frameGlobalOffset + bpS * bSize)
+                    let gP1 = min(ovEnd, strip.frameGlobalOffset + (bpS + 1) * bSize)
+                    let patchP = gP1 - gP0
+                    if patchP <= 0 { continue }
+                    // Keep the leading header/top pill intact once at the very top of Strip 0
+                    if idx == 0 && gP0 < sMap.overlayHeadPx { continue }
+
+                    let currP0 = gP0 - currGlobalOffset
+                    let currP1 = gP1 - currGlobalOffset
+                    if currP0 < 0 || currP1 > primaryLen { continue }
+
+                    for bc in 0..<sMap.gridC {
+                        guard sMap.isEffectiveOverlay(bp: bpS, bc: bc),
+                              sMap.isPrimarySpanClean(pStart: currP0, pEnd: currP1, bc: bc) else {
+                            continue
+                        }
+
+                        let c0 = bc * bSize
+                        let c1 = min(crossLen, c0 + bSize)
+                        let patchC = c1 - c0
+                        if patchC <= 0 { continue }
+
+                        ensureStripMutable(idx)
+                        let dstP = _strips[idx].srcOffset + (gP0 - _strips[idx].globalStart)
+                        if _direction == .vertical {
+                            _strips[idx].bitmap.copyFrom(
+                                src: currBitmap,
+                                srcX: c0,
+                                srcY: currP0,
+                                dstX: c0,
+                                dstY: dstP,
+                                width: patchC,
+                                height: patchP
+                            )
+                        } else {
+                            _strips[idx].bitmap.copyFrom(
+                                src: currBitmap,
+                                srcX: currP0,
+                                srcY: c0,
+                                dstX: dstP,
+                                dstY: c0,
+                                width: patchP,
+                                height: patchC
+                            )
+                        }
+                    }
+                }
+            }
+            idx -= 1
+        }
+
+        // 2. Forward patch: previous unoccluded frames clean top/mid overlays on the newly appended strip
+        //    (checks prevBitmap first, then walks back up to 8 earlier uncompacted overlapping strips for small deceleration steps)
+        let newStrip = _strips[lastStripIdx]
+        let newStart = newStrip.globalStart
+        let newEnd = newStrip.globalStart + newStrip.length
+        if newStart < newEnd {
+            let cLocalP0 = newStart - currGlobalOffset
+            let cLocalP1 = newEnd - currGlobalOffset
+            let bpStart = max(0, cLocalP0 / bSize)
+            let bpEnd = min(sMap.gridP - 1, max(bpStart, (cLocalP1 - 1) / bSize))
+
+            for bpC in bpStart...bpEnd {
+                if sMap.primaryOverlayCount[bpC] == 0 { continue }
+                let gP0 = max(newStart, currGlobalOffset + bpC * bSize)
+                let gP1 = min(newEnd, currGlobalOffset + (bpC + 1) * bSize)
+                let patchP = gP1 - gP0
+                if patchP <= 0 { continue }
+
+                for bc in 0..<sMap.gridC {
+                    guard sMap.isEffectiveOverlay(bp: bpC, bc: bc) else { continue }
+
+                    // Find the most recent prior frame that observed [gP0..<gP1) cleanly without overlay occlusion
+                    var cleanSrcBmp: RawBitmap? = nil
+                    var cleanSrcP0 = 0
+
+                    let prevP0 = gP0 - prevGlobalOffset
+                    let prevP1 = gP1 - prevGlobalOffset
+                    if prevP0 >= 0 && prevP1 <= primaryLen && sMap.isPrimarySpanClean(pStart: prevP0, pEnd: prevP1, bc: bc) {
+                        cleanSrcBmp = prevBitmap
+                        cleanSrcP0 = prevP0
+                    } else {
+                        var sIdx = lastStripIdx - 1
+                        var stepsBack = 0
+                        while sIdx >= 0 && stepsBack < 8 {
+                            let st = _strips[sIdx]
+                            let stBmpPrimary = (_direction == .vertical) ? st.bitmap.height : st.bitmap.width
+                            if stBmpPrimary == primaryLen {
+                                let p0 = gP0 - st.frameGlobalOffset
+                                let p1 = gP1 - st.frameGlobalOffset
+                                if p0 >= 0 && p1 <= primaryLen && sMap.isPrimarySpanClean(pStart: p0, pEnd: p1, bc: bc) {
+                                    cleanSrcBmp = st.bitmap
+                                    cleanSrcP0 = p0
+                                    break
+                                }
+                                if st.frameGlobalOffset + primaryLen <= gP0 { break }
+                            }
+                            sIdx -= 1
+                            stepsBack += 1
+                        }
+                    }
+
+                    guard let srcBmp = cleanSrcBmp else { continue }
+
+                    let c0 = bc * bSize
+                    let c1 = min(crossLen, c0 + bSize)
+                    let patchC = c1 - c0
+                    if patchC <= 0 { continue }
+
+                    ensureStripMutable(lastStripIdx)
+                    let dstP = _strips[lastStripIdx].srcOffset + (gP0 - _strips[lastStripIdx].globalStart)
+                    if _direction == .vertical {
+                        _strips[lastStripIdx].bitmap.copyFrom(
+                            src: srcBmp,
+                            srcX: c0,
+                            srcY: cleanSrcP0,
+                            dstX: c0,
+                            dstY: dstP,
+                            width: patchC,
+                            height: patchP
+                        )
+                    } else {
+                        _strips[lastStripIdx].bitmap.copyFrom(
+                            src: srcBmp,
+                            srcX: cleanSrcP0,
+                            srcY: c0,
+                            dstX: dstP,
+                            dstY: c0,
+                            width: patchP,
+                            height: patchC
+                        )
+                    }
+                }
             }
         }
-        guard neededLen > 0 else { return }
+    }
 
-        let bmpPrimary = (_direction == .vertical) ? strip.bitmap.height : strip.bitmap.width
-        guard bmpPrimary > neededLen + 48 && neededLen < (_primaryFrameDimension * 2) / 3 else { return }
+    /// Crops finalized strips that have scrolled completely past the current viewport down to only
+    /// their visible slice so long Retina captures use ~10x less RAM while preserving 2D back-patching & undo.
+    private func compactFinalizedStrips(currentGlobalOffset: Int) {
+        guard _strips.count >= 4 else { return }
+        var idx = _strips.count - 3
+        var inspected = 0
+        while idx >= 0 && inspected < 8 {
+            inspected += 1
+            let strip = _strips[idx]
+            // Only compact once current viewport has completely scrolled past this strip
+            if strip.globalStart + strip.length > currentGlobalOffset {
+                idx -= 1
+                continue
+            }
 
-        let cropped: RawBitmap
-        if _direction == .vertical {
-            let safeLen = min(neededLen, strip.bitmap.height - strip.srcOffset)
-            guard safeLen > 0 else { return }
-            cropped = strip.bitmap.clone(x: 0, y: strip.srcOffset, width: _crossDimension, height: safeLen)
-        } else {
-            let safeLen = min(neededLen, strip.bitmap.width - strip.srcOffset)
-            guard safeLen > 0 else { return }
-            cropped = strip.bitmap.clone(x: strip.srcOffset, y: 0, width: safeLen, height: _crossDimension)
+            var neededLen = strip.length
+            for snap in _undoStack where snap.stripCountBefore - 1 == idx {
+                if snap.lastStripLengthBefore > neededLen {
+                    neededLen = snap.lastStripLengthBefore
+                }
+            }
+            if neededLen <= 0 {
+                idx -= 1
+                continue
+            }
+
+            let bmpPrimary = (_direction == .vertical) ? strip.bitmap.height : strip.bitmap.width
+            if bmpPrimary > neededLen + 48 && neededLen < (_primaryFrameDimension * 2) / 3 {
+                let cropped: RawBitmap
+                if _direction == .vertical {
+                    let safeLen = min(neededLen, strip.bitmap.height - strip.srcOffset)
+                    if safeLen > 0 {
+                        cropped = strip.bitmap.clone(x: 0, y: strip.srcOffset, width: _crossDimension, height: safeLen)
+                        _strips[idx].bitmap = cropped
+                        _strips[idx].srcOffset = 0
+                        _strips[idx].isOwnedMutable = true
+                    }
+                } else {
+                    let safeLen = min(neededLen, strip.bitmap.width - strip.srcOffset)
+                    if safeLen > 0 {
+                        cropped = strip.bitmap.clone(x: strip.srcOffset, y: 0, width: safeLen, height: _crossDimension)
+                        _strips[idx].bitmap = cropped
+                        _strips[idx].srcOffset = 0
+                        _strips[idx].isOwnedMutable = true
+                    }
+                }
+            }
+            idx -= 1
         }
-        _strips[candidateIdx].bitmap = cropped
-        _strips[candidateIdx].srcOffset = 0
     }
 
     internal static func HasFrameMoved(prev: NormalizedFrame, curr: NormalizedFrame, zeroDiff: inout Double) -> Bool {
@@ -792,19 +1492,23 @@ public final class StitchEngine {
         activeStart: Int,
         activeEnd: Int,
         delta: Int,
-        crossMask: [Bool]?
+        crossMask: [Bool]?,
+        pxScale: Int = 1,
+        staticMap: ViewportStaticMap? = nil
     ) -> Int {
+        let scale = max(1, pxScale)
         let overlapStartInPrev = activeStart + delta
-        let safeRightLimit = prev.primaryLen - (prev.primaryLen >= 200 ? 24 : 6)
-        let maxCut = (safeRightLimit > overlapStartInPrev + 8) ? min(activeEnd, safeRightLimit) : activeEnd
+        let safeRightLimit = prev.primaryLen - (prev.primaryLen >= 200 * scale ? 24 * scale : 6 * scale)
+        let maxCut = (safeRightLimit > overlapStartInPrev + 8 * scale) ? min(activeEnd, safeRightLimit) : activeEnd
 
-        let searchWindow = min(44, (maxCut - overlapStartInPrev) / 2)
+        let searchWindow = min(80 * scale, (maxCut - overlapStartInPrev) / 2)
         if searchWindow <= 2 { return maxCut }
 
-        let searchStart = max(overlapStartInPrev + 4, maxCut - searchWindow)
+        let searchStart = max(overlapStartInPrev + 4 * scale, maxCut - searchWindow)
         var bestSlice = maxCut - 1
         var bestSeamCost = Double.greatestFiniteMagnitude
         let plan = ActiveBinPlan(crossMask: crossMask, midBin: SAMPLE_COUNT / 2)
+        let ovMap = (staticMap?.hasConfirmedOverlays == true) ? staticMap : nil
 
         if searchStart < maxCut {
             for sPrev in searchStart..<maxCut {
@@ -815,7 +1519,17 @@ public final class StitchEngine {
                 let gradPenalty = Double(prev.edgeEnergy[sPrev] + curr.edgeEnergy[sCurr]) * 0.45
                 let textPenalty = Double(prev.textComplexity[sPrev] + curr.textComplexity[sCurr]) * 0.35
 
-                let seamCost = diff * 2.0 + gradPenalty + textPenalty
+                var overlayPenalty = 0.0
+                if let ov = ovMap {
+                    let bpP = min(ov.gridP - 1, sPrev / ov.blockSize)
+                    let bpC = min(ov.gridP - 1, sCurr / ov.blockSize)
+                    let ovHits = ov.primaryOverlayCount[bpP] + ov.primaryOverlayCount[bpC]
+                    if ovHits > 0 {
+                        overlayPenalty = 40.0 * Double(ovHits)
+                    }
+                }
+
+                let seamCost = diff * 2.0 + gradPenalty + textPenalty + overlayPenalty
                 if seamCost < bestSeamCost {
                     bestSeamCost = seamCost
                     bestSlice = sPrev
@@ -992,8 +1706,9 @@ public final class StitchEngine {
         return maxDiff
     }
 
-    internal static func DetectStickyHeadStrict(prev: NormalizedFrame, curr: NormalizedFrame, maxHead: Int, crossMask: [Bool]?) -> Int {
+    internal static func DetectStickyHeadStrict(prev: NormalizedFrame, curr: NormalizedFrame, maxHead: Int, crossMask: [Bool]?, pxScale: Int = 1) -> Int {
         guard maxHead > 0 else { return 0 }
+        let scale = max(1, pxScale)
         var sliceMovedArr = Array(repeating: false, count: maxHead)
         var statTextArr = Array(repeating: false, count: maxHead)
         var totalStatCount = 0
@@ -1014,11 +1729,11 @@ public final class StitchEngine {
                     totalStatTextSlices += 1
 
                     var recentText = 0
-                    let jStart = max(0, s - 23)
+                    let jStart = max(0, s - (24 * scale - 1))
                     for j in jStart...s {
                         if statTextArr[j] { recentText += 1 }
                     }
-                    if recentText >= 5 && totalStatCount * 100 >= (s + 1) * 72 {
+                    if recentText >= 5 * scale && totalStatCount * 100 >= (s + 1) * 72 {
                         lastStatTextClusterSlice = s + 1
                     }
                 }
@@ -1027,7 +1742,7 @@ public final class StitchEngine {
 
         var lastTransitionSlice = lastStatTextClusterSlice
         let stationaryTextSlices = totalStatTextSlices
-        let startScan = (lastStatTextClusterSlice >= 24) ? max(0, lastStatTextClusterSlice - 4) : 0
+        let startScan = (lastStatTextClusterSlice >= 24 * scale) ? max(0, lastStatTextClusterSlice - 4 * scale) : 0
 
         var movingBurstCount = 0
         var gapSlices = 0
@@ -1038,7 +1753,7 @@ public final class StitchEngine {
                 if !sliceMovedArr[s] {
                     if movingBurstCount > 0 {
                         gapSlices += 1
-                        if gapSlices > 3 {
+                        if gapSlices > 3 * scale {
                             movingBurstCount = 0
                             gapSlices = 0
                             firstMovingSlice = -1
@@ -1047,7 +1762,7 @@ public final class StitchEngine {
 
                     if movingBurstCount == 0 {
                         if (prev.edgeEnergy[s] >= 2 && curr.edgeEnergy[s] >= 2) ||
-                            (stationaryTextSlices >= 6 && prev.edgeEnergy[s] >= 1 && curr.edgeEnergy[s] >= 1) {
+                            (stationaryTextSlices >= 6 * scale && prev.edgeEnergy[s] >= 1 && curr.edgeEnergy[s] >= 1) {
                             lastTransitionSlice = max(lastTransitionSlice, s + 1)
                         }
                     }
@@ -1056,14 +1771,14 @@ public final class StitchEngine {
                     movingBurstCount += 1
                     gapSlices = 0
 
-                    if movingBurstCount >= 6 {
+                    if movingBurstCount >= 6 * scale {
                         let moveStart = firstMovingSlice
-                        if stationaryTextSlices >= 8 && moveStart >= 32 && moveStart - lastTransitionSlice <= 24 {
-                            lastTransitionSlice = max(lastTransitionSlice, moveStart - 2)
-                        } else if stationaryTextSlices >= 8 && lastTransitionSlice == lastStatTextClusterSlice && moveStart > lastTransitionSlice {
-                            lastTransitionSlice = min(moveStart - 2, lastStatTextClusterSlice + 18)
-                        } else if moveStart >= 12 && SliceMeanLumaDifference(f: prev, s1: 0, s2: moveStart - 1) < 1.5 &&
-                                    abs(SliceMeanLuma(f: prev, s: moveStart / 2) - SliceMeanLuma(f: prev, s: min(prev.primaryLen - 1, moveStart + 20))) > 12.0 {
+                        if stationaryTextSlices >= 8 * scale && moveStart >= 32 * scale && moveStart - lastTransitionSlice <= 24 * scale {
+                            lastTransitionSlice = max(lastTransitionSlice, moveStart - 2 * scale)
+                        } else if stationaryTextSlices >= 8 * scale && lastTransitionSlice == lastStatTextClusterSlice && moveStart > lastTransitionSlice {
+                            lastTransitionSlice = min(moveStart - 2 * scale, lastStatTextClusterSlice + 18 * scale)
+                        } else if moveStart >= 12 * scale && SliceMeanLumaDifference(f: prev, s1: 0, s2: moveStart - 1) < 1.5 &&
+                                    abs(SliceMeanLuma(f: prev, s: moveStart / 2) - SliceMeanLuma(f: prev, s: min(prev.primaryLen - 1, moveStart + 20 * scale))) > 12.0 {
                             lastTransitionSlice = moveStart
                         }
                         break
@@ -1072,10 +1787,11 @@ public final class StitchEngine {
             }
         }
 
-        return lastTransitionSlice >= 8 ? lastTransitionSlice : 0
+        return lastTransitionSlice >= 8 * scale ? lastTransitionSlice : 0
     }
 
-    internal static func DetectStickyTailStrict(prev: NormalizedFrame, curr: NormalizedFrame, maxTail: Int, crossMask: [Bool]?) -> Int {
+    internal static func DetectStickyTailStrict(prev: NormalizedFrame, curr: NormalizedFrame, maxTail: Int, crossMask: [Bool]?, pxScale: Int = 1) -> Int {
+        let scale = max(1, pxScale)
         let len = prev.primaryLen
         var lastTransitionTail = 0
         var stationaryTextSlices = 0
@@ -1089,19 +1805,19 @@ public final class StitchEngine {
                 if prev.textComplexity[s] >= 2 && curr.textComplexity[s] >= 2 {
                     stationaryTextSlices += 1
                 }
-                if prev.edgeEnergy[s] >= 2 && curr.edgeEnergy[s] >= 2 && (i < 22 || stationaryTextSlices >= 4) {
+                if prev.edgeEnergy[s] >= 2 && curr.edgeEnergy[s] >= 2 && (i < 22 * scale || stationaryTextSlices >= 4 * scale) {
                     lastTransitionTail = i + 1
                 }
             } else {
-                if i >= 10 && SliceMeanLumaDifference(f: prev, s1: len - 1, s2: s + 1) < 1.5 &&
-                    abs(SliceMeanLuma(f: prev, s: len - 1 - i / 2) - SliceMeanLuma(f: prev, s: max(0, s - 20))) > 12.0 {
+                if i >= 10 * scale && SliceMeanLumaDifference(f: prev, s1: len - 1, s2: s + 1) < 1.5 &&
+                    abs(SliceMeanLuma(f: prev, s: len - 1 - i / 2) - SliceMeanLuma(f: prev, s: max(0, s - 20 * scale))) > 12.0 {
                     lastTransitionTail = i
                 }
                 break
             }
         }
 
-        return lastTransitionTail >= 8 ? lastTransitionTail : 0
+        return lastTransitionTail >= 8 * scale ? lastTransitionTail : 0
     }
 
     private static func SliceMeanLuma(f: NormalizedFrame, s: Int) -> Double {
@@ -1310,8 +2026,8 @@ public final class StitchEngine {
         let midBin = Self.FindActiveMaskMidpoint(crossMask: activeCrossMask)
         let binPlan = ActiveBinPlan(crossMask: activeCrossMask, midBin: midBin)
 
-        let crossStart = min(Self.LEADING_BORDER_MARGIN, _crossDimension / 8)
-        let crossEnd = max(crossStart + 8, _crossDimension - min(Self.SCROLLBAR_MARGIN, _crossDimension / 5))
+        let crossStart = min(Self.LEADING_BORDER_MARGIN * _pxScale, _crossDimension / 8)
+        let crossEnd = max(crossStart + 8, _crossDimension - min(Self.SCROLLBAR_MARGIN * _pxScale, _crossDimension / 5))
         let spanPlan = CrossSpanPlan(crossStart: crossStart, crossEnd: crossEnd, crossMask: activeCrossMask, midBin: midBin)
 
         var totalEnergy: Int64 = 0
@@ -2060,6 +2776,8 @@ public final class StitchEngine {
         let currEdge = currNorm.edgeEnergy
         let halfMeanText = meanTextComp / 2
         let primaryLen = prevNorm.primaryLen
+        let ovMap = (_staticMap?.hasConfirmedOverlays == true) ? _staticMap : nil
+        let ovBSize = ovMap?.blockSize ?? 1
 
         for sPrev in overlapStartInPrev..<activeEnd {
             let sCurr = sPrev - delta
@@ -2079,6 +2797,10 @@ public final class StitchEngine {
                 if (relS & 3) != 0 { continue }
                 if impStride > 1 && ((relS >> 2) % impStride) != 0 { continue }
             }
+
+            let bpPrev = ovMap != nil ? min(ovMap!.gridP - 1, sPrev / ovBSize) : 0
+            let bpCurr = ovMap != nil ? min(ovMap!.gridP - 1, sCurr / ovBSize) : 0
+            let checkOverlayMask = ovMap != nil && (ovMap!.primaryOverlayCount[bpPrev] > 0 || ovMap!.primaryOverlayCount[bpCurr] > 0)
 
             let rowWeight = (textComp >= meanTextComp) ? 10.0 : (energy >= meanEnergy ? 4.0 : 0.5)
 
@@ -2103,6 +2825,13 @@ public final class StitchEngine {
                 func scanVertSpan(start: Int, end: Int, diffAcc: inout Int64, weightAcc: inout Int64, edgeAcc: inout Int) {
                     var x = start
                     while x < end {
+                        if checkOverlayMask, let ov = ovMap {
+                            let bc = x / ovBSize
+                            if ov.isEffectiveOverlay(bp: bpPrev, bc: bc) || ov.isEffectiveOverlay(bp: bpCurr, bc: bc) {
+                                x += crossStep
+                                continue
+                            }
+                        }
                         let idx = x * 4
                         let lumaPrev = Int(rowPrev[idx + 1])
                         let lumaCurr = Int(rowCurr[idx + 1])
@@ -2201,6 +2930,13 @@ public final class StitchEngine {
                 func scanHorizSpan(start: Int, end: Int, diffAcc: inout Int64, weightAcc: inout Int64, edgeAcc: inout Int) {
                     var y = start
                     while y < end {
+                        if checkOverlayMask, let ov = ovMap {
+                            let bc = y / ovBSize
+                            if ov.isEffectiveOverlay(bp: bpPrev, bc: bc) || ov.isEffectiveOverlay(bp: bpCurr, bc: bc) {
+                                y += crossStep
+                                continue
+                            }
+                        }
                         let rowPtrPrev = ptrPrev + y * stridePrev
                         let rowPtrCurr = ptrCurr + y * strideCurr
                         let pxPrev = rowPtrPrev + xPrevOffset
@@ -2488,17 +3224,18 @@ public final class StitchEngine {
         }
     }
 
-    internal static func ExtractNormalizedFrame(bmp: RawBitmap, direction: ScrollDirection) -> NormalizedFrame {
+    internal static func ExtractNormalizedFrame(bmp: RawBitmap, direction: ScrollDirection, pxScale: Int = 1) -> NormalizedFrame {
         let width = bmp.width
         let height = bmp.height
+        let scale = max(1, pxScale)
 
         let primaryLen = direction == .vertical ? height : width
         let crossLen = direction == .vertical ? width : height
 
         let norm = NormalizedFrame(primaryLen: primaryLen, crossLen: crossLen)
 
-        let crossStart = min(LEADING_BORDER_MARGIN, crossLen / 8)
-        let crossEnd = max(crossStart + 4, crossLen - min(SCROLLBAR_MARGIN, crossLen / 5))
+        let crossStart = min(LEADING_BORDER_MARGIN * scale, crossLen / 8)
+        let crossEnd = max(crossStart + 4, crossLen - min(SCROLLBAR_MARGIN * scale, crossLen / 5))
         let activeCrossSpan = max(1, crossEnd - crossStart)
 
         let scan0 = bmp.pixels

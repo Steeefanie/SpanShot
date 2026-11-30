@@ -13,10 +13,12 @@ public enum SelfTestRunner {
         let tHorizPass = testSparseExcelTableHorizontalStitchingNoLineShift()
         let webTablePass = testEnterpriseWebTableWithWideFrozenLeftAndStaticTopBottom()
         let v110Pass = testV110SettingsUpdaterAndIcon()
+        let floatOverlayPass = testRetinaFloatingButtonsAndOverlaysElimination()
+        let edgeOverlayPass = testEdgeCaseOverlaysFrostedHeaderAndStaticSidebar()
 
         print("----------------------------------------------------")
-        if vPass && hPass && sPass && tVertPass && tHorizPass && webTablePass && v110Pass {
-            print("OVERALL RESULT: ALL 7 TEST SUITES PASSED (100% Pixel-Exact, 0 Line Shift, v1.1.0 Verified)")
+        if vPass && hPass && sPass && tVertPass && tHorizPass && webTablePass && v110Pass && floatOverlayPass && edgeOverlayPass {
+            print("OVERALL RESULT: ALL 9 TEST SUITES PASSED (100% Pixel-Exact, 0 Line Shift, 0 Floating Ghosting)")
             return 0
         } else {
             print("OVERALL RESULT: SOME TESTS FAILED")
@@ -655,10 +657,10 @@ public enum SelfTestRunner {
         print("\n[Test 7] v1.1.0 Features (Verified Auto-Save + Semantic Version Compare + Scissors Icon)")
 
         // 1. Semantic version comparison
-        guard UpdateManager.currentVersion == "1.2.1" else { return false }
-        guard UpdateManager.isVersionNewer(candidate: "v1.3.0", current: "1.2.1") else { return false }
-        guard !UpdateManager.isVersionNewer(candidate: "v1.2.1", current: "1.2.1") else { return false }
-        guard !UpdateManager.isVersionNewer(candidate: "v1.2.0", current: "1.2.1") else { return false }
+        guard UpdateManager.currentVersion == "1.2.2" else { return false }
+        guard UpdateManager.isVersionNewer(candidate: "v1.3.0", current: "1.2.2") else { return false }
+        guard !UpdateManager.isVersionNewer(candidate: "v1.2.2", current: "1.2.2") else { return false }
+        guard !UpdateManager.isVersionNewer(candidate: "v1.2.1", current: "1.2.2") else { return false }
 
         // 2. Folder write validation & auto-save bitmap
         let tmpDir = (NSTemporaryDirectory() as NSString).appendingPathComponent("SpanShot_SelfTest_\(UUID().uuidString)")
@@ -690,6 +692,261 @@ public enum SelfTestRunner {
         }
 
         print("  -> [PASS] v1.1.0 Verified Auto-Save, Updater & Scissors Icon Verified!")
+        return true
+    }
+
+    /// Tests elimination of real-world floating UI overlays at 2x Retina across mixed 30fps small & large steps:
+    /// - Bottom-center white circular "Scroll to Bottom ↓" button with subtle border & drop shadow
+    /// - Bottom sticky chat input box with padding & blinking text cursor
+    /// - Top-center floating "3 new messages" pill
+    /// - Mid-screen right-edge floating FAB (requires true 2D bidirectional clean-frame patching)
+    /// - Delayed "Back to Top ↑" floating button appearing only from Frame 3 onward
+    private static func testRetinaFloatingButtonsAndOverlaysElimination() -> Bool {
+        print("\n[Test 8] Retina 2x Floating Buttons & Overlays Elimination (Bottom ↓ FAB + Mid FAB + Top Pill + Sticky Input)")
+
+        let vw = 1000
+        let vh = 800
+        let fullDocH = 3200
+
+        let cleanDoc = RawBitmap(width: vw, height: fullDocH, scaleFactor: 2.0)
+        cleanDoc.clear(r: 255, g: 255, b: 255)
+        var y = 16
+        while y < fullDocH - 56 {
+            let idx = y / 60
+            let bgR: UInt8 = (idx % 2 == 0) ? 255 : 246
+            let bgG: UInt8 = (idx % 2 == 0) ? 255 : 249
+            let bgB: UInt8 = (idx % 2 == 0) ? 255 : 254
+            cleanDoc.fillRect(x: 24, y: y, w: vw - 64, h: 52, r: bgR, g: bgG, b: bgB)
+            let cr = UInt8((idx * 61 + 40) % 210)
+            let cg = UInt8((idx * 97 + 30) % 180)
+            let cb = UInt8((idx * 43 + 50) % 220)
+            cleanDoc.fillRect(x: 40, y: y + 10, w: 56, h: 32, r: cr, g: cg, b: cb)
+            let msg = String(format: "Message #%03d — Retina scroll content verification line [offset=%d]", idx, y)
+            cleanDoc.drawString(msg, x: 112, y: y + 12, fontSize: 22.0, bold: false, r: 24, g: 28, b: 36)
+            y += 60
+        }
+
+        let engine = StitchEngine(direction: .vertical)
+        // Mix of small 30fps steps (44..58px) and medium/large steps (140..190px)
+        let steps = [0, 48, 54, 46, 150, 56, 170, 165, 52, 185, 160, 145, 175, 155]
+        var scrollY = 0
+        var totalPushMs = 0.0
+
+        for (i, step) in steps.enumerated() {
+            scrollY += step
+            let frame = cleanDoc.clone(x: 0, y: scrollY, width: vw, height: vh)
+            frame.scaleFactor = 2.0
+
+            // 1. Top floating pill ("3 条新消息") at y=[24..64], x=[410..590]
+            frame.fillRect(x: 410, y: 24, w: 180, h: 40, r: 0, g: 122, b: 255)
+            frame.drawString("3 New Msgs", x: 434, y: 32, fontSize: 18.0, bold: true, r: 255, g: 255, b: 255)
+
+            // 2. Mid-screen right-edge floating FAB at y=[360..424], x=[892..956]
+            frame.fillRect(x: 892, y: 360, w: 64, h: 64, r: 44, g: 48, b: 60)
+            frame.drawString("AI", x: 910, y: 378, fontSize: 22.0, bold: true, r: 255, g: 255, b: 255)
+
+            // 3. Bottom-center white circular "Scroll to Bottom ↓" button with subtle border & shadow at y=[636..704], x=[466..534]
+            frame.fillRect(x: 463, y: 639, w: 74, h: 70, r: 230, g: 233, b: 238) // soft shadow
+            frame.fillRect(x: 466, y: 636, w: 68, h: 68, r: 255, g: 255, b: 255) // white fill
+            frame.drawRect(x: 466, y: 636, w: 68, h: 68, r: 196, g: 202, b: 210, thickness: 2)
+            frame.drawLineVertical(x: 499, y0: 652, y1: 684, r: 40, g: 44, b: 52, thickness: 4)
+            frame.drawLineHorizontal(x0: 488, x1: 512, y: 676, r: 40, g: 44, b: 52, thickness: 4)
+
+            // 4. Delayed "Back to Top ↑" floating button appearing only from Frame 3 onward at y=[636..704], x=[880..948]
+            if i >= 3 {
+                frame.fillRect(x: 880, y: 636, w: 68, h: 68, r: 245, g: 246, b: 250)
+                frame.drawRect(x: 880, y: 636, w: 68, h: 68, r: 160, g: 168, b: 180, thickness: 2)
+                frame.drawString("TOP", x: 892, y: 656, fontSize: 18.0, bold: true, r: 30, g: 30, b: 36)
+            }
+
+            // 5. Bottom sticky chat input bar at y=[720..800] with padding and blinking cursor
+            frame.fillRect(x: 0, y: 720, w: vw, h: 80, r: 248, g: 249, b: 251)
+            frame.drawLineHorizontal(x0: 0, x1: vw - 1, y: 720, r: 218, g: 222, b: 230, thickness: 2)
+            frame.fillRect(x: 24, y: 734, w: vw - 160, h: 48, r: 255, g: 255, b: 255)
+            frame.drawRect(x: 24, y: 734, w: vw - 160, h: 48, r: 206, g: 210, b: 218, thickness: 2)
+            frame.drawString("Type a message...", x: 42, y: 746, fontSize: 18.0, bold: false, r: 150, g: 156, b: 166)
+            if i % 2 == 0 {
+                frame.fillRect(x: 40, y: 744, w: 3, h: 28, r: 0, g: 122, b: 255) // blinking cursor
+            }
+
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let res = engine.pushFrame(frame)
+            let dt = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            if i > 0 {
+                totalPushMs += dt
+                let err = abs(res.deltaPixels - step)
+                if res.status != .stitched || err > 1 {
+                    print(String(format: "  [FAIL] Step %d: exp=%d got=%d status=%@", i, step, res.deltaPixels, String(describing: res.status)))
+                    return false
+                }
+            }
+        }
+
+        let expectedTotalH = vh + scrollY
+        guard let stitched = engine.renderStitchedBitmap() else { return false }
+        if abs(stitched.height - expectedTotalH) > 4 {
+            print(String(format: "  [FAIL] Stitched height %d != expected %d", stitched.height, expectedTotalH))
+            return false
+        }
+
+        // Verify the entire middle body [100 ..< expectedTotalH - 200] against the clean overlay-free ground truth!
+        // Every floating button (bottom ↓, delayed ↑, top pill, mid-screen AI FAB, and sticky input bar) MUST be 100% gone!
+        let checkStart = 100
+        let checkEnd = min(stitched.height, expectedTotalH) - 200
+        var bodyMismatches = 0
+        for row in checkStart..<checkEnd {
+            let rowA = (stitched.pixels + row * stitched.stride).withMemoryRebound(to: UInt32.self, capacity: vw) { $0 }
+            let rowB = (cleanDoc.pixels + row * cleanDoc.stride).withMemoryRebound(to: UInt32.self, capacity: vw) { $0 }
+            for x in 16..<(vw - 36) {
+                if rowA[x] != rowB[x] { bodyMismatches += 1 }
+            }
+        }
+        let totalChecked = (checkEnd - checkStart) * (vw - 52)
+        let avgMs = totalPushMs / Double(steps.count - 1)
+        print(String(
+            format: "  Stitched %dx%d (avg %.2fms/frame) | Body overlay check [%d..<%d]: %d mismatched pixels out of %d",
+            stitched.width, stitched.height, avgMs, checkStart, checkEnd, bodyMismatches, totalChecked
+        ))
+
+        if bodyMismatches != 0 {
+            print("  -> [FAIL] Floating button or sticky overlay leaked into stitched body!")
+            return false
+        }
+
+        print("  -> [PASS] All Floating Buttons & Overlays Completely Eliminated (0 Ghost Pixels)!")
+        return true
+    }
+
+    /// Tests three hard real-world edge cases:
+    /// (a) 30fps tiny constant 26px steps with an 88px tall bottom ↓ button + pure-white margin FAB
+    /// (b) Translucent frosted-glass sticky header (alpha=0.72) blended over scrolling content
+    /// (c) Static 220px left sidebar preserved intact while right scrolling pane's floating ↓ button is eliminated
+    private static func testEdgeCaseOverlaysFrostedHeaderAndStaticSidebar() -> Bool {
+        print("\n[Test 9] Edge Overlays (30fps Tiny Steps + Pure-White Margin + Frosted Header + Static Left Sidebar)")
+
+        let vw = 1000
+        let vh = 800
+        let fullH = 2600
+
+        func buildDoc(pureWhiteMargin: Bool) -> RawBitmap {
+            let doc = RawBitmap(width: vw, height: fullH, scaleFactor: 2.0)
+            doc.clear(r: 255, g: 255, b: 255)
+            var y = 16
+            while y < fullH - 56 {
+                let idx = y / 60
+                if !pureWhiteMargin {
+                    let bgR: UInt8 = (idx % 2 == 0) ? 255 : 246
+                    let bgG: UInt8 = (idx % 2 == 0) ? 255 : 249
+                    let bgB: UInt8 = (idx % 2 == 0) ? 255 : 254
+                    doc.fillRect(x: 24, y: y, w: vw - 64, h: 52, r: bgR, g: bgG, b: bgB)
+                }
+                let cr = UInt8((idx * 61 + 40) % 210)
+                let cg = UInt8((idx * 97 + 30) % 180)
+                let cb = UInt8((idx * 43 + 50) % 220)
+                doc.fillRect(x: 40, y: y + 10, w: 52, h: 32, r: cr, g: cg, b: cb)
+                let line = String(format: "Item #%03d — Edge overlay verification row [y=%d]", idx, y)
+                doc.drawString(line, x: 108, y: y + 12, fontSize: 20.0, bold: false, r: 24, g: 28, b: 36)
+                y += 60
+            }
+            return doc
+        }
+
+        func countRegionMismatches(_ a: RawBitmap, _ b: RawBitmap, y0: Int, y1: Int, x0: Int, x1: Int) -> Int {
+            var mis = 0
+            for row in y0..<y1 {
+                let rA = (a.pixels + row * a.stride).withMemoryRebound(to: UInt32.self, capacity: a.width) { $0 }
+                let rB = (b.pixels + row * b.stride).withMemoryRebound(to: UInt32.self, capacity: b.width) { $0 }
+                for x in x0..<x1 {
+                    if rA[x] != rB[x] { mis += 1 }
+                }
+            }
+            return mis
+        }
+
+        // (a) 30fps tiny constant 26px steps x 35 frames + 88px tall ↓ button + pure-white margin FAB
+        let marginDoc = buildDoc(pureWhiteMargin: true)
+        let engA = StitchEngine(direction: .vertical)
+        var syA = 0
+        for i in 0...35 {
+            let step = (i == 0) ? 0 : 26
+            syA += step
+            let f = marginDoc.clone(x: 0, y: syA, width: vw, height: vh)
+            f.scaleFactor = 2.0
+            f.fillRect(x: 450, y: 690, w: 88, h: 88, r: 255, g: 255, b: 255)
+            f.drawRect(x: 450, y: 690, w: 88, h: 88, r: 170, g: 176, b: 186, thickness: 2)
+            f.drawLineVertical(x: 493, y0: 712, y1: 756, r: 30, g: 34, b: 42, thickness: 4)
+            f.drawLineHorizontal(x0: 478, x1: 510, y: 744, r: 30, g: 34, b: 42, thickness: 4)
+            f.fillRect(x: 860, y: 690, w: 68, h: 68, r: 36, g: 40, b: 50)
+            f.drawString("UP", x: 876, y: 710, fontSize: 20.0, bold: true, r: 255, g: 255, b: 255)
+            let r = engA.pushFrame(f)
+            if i > 0 && (r.status != .stitched || abs(r.deltaPixels - step) > 1) { return false }
+        }
+        guard let stA = engA.renderStitchedBitmap() else { return false }
+        let misA = countRegionMismatches(stA, marginDoc, y0: 40, y1: stA.height - 130, x0: 16, x1: vw - 36)
+
+        // (b) Translucent frosted-glass sticky header (alpha=0.72)
+        let fullDoc = buildDoc(pureWhiteMargin: false)
+        let engB = StitchEngine(direction: .vertical)
+        let stepsB = [0, 110, 145, 95, 160, 130, 140, 120]
+        var syB = 0
+        for (i, step) in stepsB.enumerated() {
+            syB += step
+            let f = fullDoc.clone(x: 0, y: syB, width: vw, height: vh)
+            f.scaleFactor = 2.0
+            for y in 0..<88 {
+                let row = f.pixels + y * f.stride
+                for x in 0..<vw {
+                    let off = x * 4
+                    row[off]     = UInt8((Int(row[off])     * 28 + 252 * 72) / 100)
+                    row[off + 1] = UInt8((Int(row[off + 1]) * 28 + 246 * 72) / 100)
+                    row[off + 2] = UInt8((Int(row[off + 2]) * 28 + 244 * 72) / 100)
+                }
+            }
+            f.drawLineHorizontal(x0: 0, x1: vw - 1, y: 87, r: 210, g: 214, b: 222, thickness: 2)
+            f.drawString("Frosted Glass Navigation Bar", x: 32, y: 28, fontSize: 24.0, bold: true, r: 20, g: 24, b: 36)
+            let r = engB.pushFrame(f)
+            if i > 0 && (r.status != .stitched || abs(r.deltaPixels - step) > 1) { return false }
+        }
+        guard let stB = engB.renderStitchedBitmap() else { return false }
+        let misB = countRegionMismatches(stB, fullDoc, y0: 110, y1: stB.height - 40, x0: 16, x1: vw - 36)
+
+        // (c) Static 220px left sidebar preserved while right pane's floating ↓ button is eliminated
+        let sidebarW = 220
+        let sidebarRef = RawBitmap(width: sidebarW, height: vh, scaleFactor: 2.0)
+        sidebarRef.clear(r: 242, g: 244, b: 248)
+        for k in 0..<12 {
+            sidebarRef.fillRect(x: 16, y: 20 + k * 62, w: 188, h: 42, r: 230, g: 234, b: 242)
+            sidebarRef.drawString(String(format: "# channel-%02d", k), x: 26, y: 30 + k * 62, fontSize: 18.0, bold: true, r: 40, g: 46, b: 60)
+        }
+        let engC = StitchEngine(direction: .vertical)
+        let stepsC = [0, 120, 145, 135, 150, 125, 140]
+        var syC = 0
+        for (i, step) in stepsC.enumerated() {
+            syC += step
+            let f = fullDoc.clone(x: 0, y: syC, width: vw, height: vh)
+            f.scaleFactor = 2.0
+            f.copyFrom(src: sidebarRef, srcX: 0, srcY: 0, dstX: 0, dstY: 0, width: sidebarW, height: vh)
+            f.drawLineVertical(x: sidebarW - 1, y0: 0, y1: vh - 1, r: 205, g: 210, b: 220, thickness: 2)
+            f.fillRect(x: 580, y: 690, w: 68, h: 68, r: 255, g: 255, b: 255)
+            f.drawRect(x: 580, y: 690, w: 68, h: 68, r: 170, g: 176, b: 186, thickness: 2)
+            f.drawString("DN", x: 594, y: 710, fontSize: 20.0, bold: true, r: 30, g: 34, b: 42)
+            let r = engC.pushFrame(f)
+            if i > 0 && (r.status != .stitched || abs(r.deltaPixels - step) > 1) { return false }
+        }
+        guard let stC = engC.renderStitchedBitmap() else { return false }
+        let misCRight = countRegionMismatches(stC, fullDoc, y0: 40, y1: stC.height - 130, x0: sidebarW + 20, x1: vw - 36)
+        let misCSidebar = countRegionMismatches(stC, sidebarRef, y0: 20, y1: 400, x0: 16, x1: sidebarW - 20)
+
+        print("  (a) 30fps Tiny Steps + Pure-White Margin mismatches: \(misA)")
+        print("  (b) Frosted-Glass Sticky Header mismatches: \(misB)")
+        print("  (c) Right Scrolling mismatches: \(misCRight) | Left Sidebar intact mismatches: \(misCSidebar)")
+
+        if misA != 0 || misB != 0 || misCRight != 0 || misCSidebar != 0 {
+            print("  -> [FAIL] Edge overlay or sidebar preservation failed!")
+            return false
+        }
+
+        print("  -> [PASS] Edge Overlays & Static Sidebar Preservation Verified (0 Mismatches)!")
         return true
     }
 }

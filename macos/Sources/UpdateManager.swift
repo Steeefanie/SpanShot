@@ -15,7 +15,7 @@ public final class UpdateCheckResult {
 
 /// Online update checker and in-app DMG update puller (1:1 port of src/UpdateManager.cs for macOS).
 public enum UpdateManager {
-    public static let currentVersion = "1.2.1"
+    public static let currentVersion = "1.2.2"
     public static let releasesLatestApiUrl = "https://api.github.com/repos/Steeefanie/SpanShot/releases/latest"
     public static let releasesLatestWebUrl = "https://github.com/Steeefanie/SpanShot/releases/latest"
     public static let releasesPageUrl = "https://github.com/Steeefanie/SpanShot/releases"
