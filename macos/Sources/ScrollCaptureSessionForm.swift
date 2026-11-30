@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import QuartzCore
 
 public enum ScrollSessionExitAction: Int {
     case cancelled = 0
@@ -64,23 +65,45 @@ internal final class HollowBorderOverlay: NSPanel {
     }
 }
 
-/// Floating 210x250 live preview & control panel docked outside the capture region (1:1 port of src/ScrollCaptureSessionForm.cs).
+/// Floating 210x250 live preview & control panel docked outside the capture region.
+/// Uses continuous ScreenCaptureKit `SCStream` + off-main-thread stitching + GPU `CALayer` preview swaps
+/// for smooth 30 FPS live preview with zero UI freezes.
 public final class ScrollCaptureSessionForm: NSPanel {
     fileprivate let captureRectTopDown: CGRect
     fileprivate let direction: ScrollDirection
     fileprivate let engine: StitchEngine
     fileprivate let borderOverlay: HollowBorderOverlay
-    fileprivate var captureTimer: Timer?
-    fileprivate var keyMonitor: Any?
-    fileprivate var localKeyMonitor: Any?
+
+    // Async capture & stitching pipeline (engine is accessed exclusively on stitchQueue until completion)
+    private let stitchQueue = DispatchQueue(label: "com.steeefanie.spanshot.scrollstitch", qos: .userInteractive)
+    private let fallbackCaptureQueue = DispatchQueue(label: "com.steeefanie.spanshot.scrollfallback", qos: .userInteractive)
+    private let frameLock = NSLock()
+    private var liveStream: LiveRegionCaptureStream?
+    private var pendingFrame: RawBitmap?
+    private var stitchWorkerActive = false
+    private var fallbackCaptureInFlight = false
+    private var sessionCompletedAtomic = false
+    private var isDraggingPanelAtomic = false
+    private var hasReceivedAnyFrame = false
+    private var previewBoxPxW: Int = 188
+    private var previewBoxPxH: Int = 168
+    private var previewScale: CGFloat = 2.0
+    private var lastProgressUptime: TimeInterval = 0
+
+    private var streamWatchdog: DispatchWorkItem?
+    private var fallbackTimer: Timer?
+    private var autoScrollTimer: Timer?
+    private var keyMonitor: Any?
+    private var localKeyMonitor: Any?
 
     fileprivate var autoScrolling = false
-    fileprivate var autoScrollTickCounter = 0
-    fileprivate var noMoveAutoCount = 0
-    fileprivate var horizMethod: HorizontalScrollMethod = .nativeHWheel
+    private var autoScrollTick = 0
+    private var horizMethodSwitches = 0
+    private var horizMethod: HorizontalScrollMethod = .nativeHWheel
 
-    private static let autoScrollWheelAmount: Int32 = 56
-    private static let autoScrollTickModulo = 4
+    // Smooth 30Hz auto-scroll increments (~540 px/s continuous glide instead of choppy 5Hz jumps)
+    private static let autoScrollStepPx: Int32 = 18
+    private static let autoScrollInterval: TimeInterval = 1.0 / 30.0
 
     fileprivate var draggingPanel = false
     fileprivate var dragStartScreenPt: NSPoint = .zero
@@ -88,7 +111,8 @@ public final class ScrollCaptureSessionForm: NSPanel {
     fileprivate var mousePos: NSPoint = .zero
 
     fileprivate var dimensionText: String = ""
-    fileprivate var latestPreviewImage: NSImage?
+    fileprivate var stitchedFrameCount: Int = 0
+    private var panelViewRef: SessionPanelView?
 
     fileprivate var headerDragRect: NSRect = .zero
     fileprivate var previewCanvasRect: NSRect = .zero
@@ -101,11 +125,73 @@ public final class ScrollCaptureSessionForm: NSPanel {
     private var onSessionFinished: ((RawBitmap?, ScrollSessionExitAction) -> Void)?
     private var isCompleted = false
 
+    /// Click-through, non-flipped layer-hosted view for zero-overhead GPU preview texture updates.
+    private final class PreviewCanvasHostView: NSView {
+        let imageLayer = CALayer()
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            let hostLayer = CALayer()
+            hostLayer.cornerRadius = 5.0
+            hostLayer.cornerCurve = .continuous
+            hostLayer.masksToBounds = true
+            hostLayer.borderWidth = 1.0
+            hostLayer.backgroundColor = UiTheme.canvasBg.cgColor
+            hostLayer.borderColor = UiTheme.borderSubtle.cgColor
+
+            imageLayer.contentsGravity = .resize
+            imageLayer.magnificationFilter = .linear
+            imageLayer.minificationFilter = .trilinear
+            hostLayer.addSublayer(imageLayer)
+
+            self.layer = hostLayer
+            self.wantsLayer = true
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            return nil
+        }
+
+        func updatePreview(cgImage: CGImage, logicalWidth: CGFloat, logicalHeight: CGFloat, scale: CGFloat) {
+            let cw = bounds.width
+            let ch = bounds.height
+            let maxW = max(1.0, cw - 6.0)
+            let maxH = max(1.0, ch - 6.0)
+            let drawW = min(maxW, logicalWidth)
+            let drawH = min(maxH, logicalHeight)
+            let px = floor((cw - drawW) / 2.0)
+            let py = floor((ch - drawH) / 2.0)
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            imageLayer.contentsScale = max(1.0, scale)
+            imageLayer.frame = CGRect(x: px, y: py, width: drawW, height: drawH)
+            imageLayer.contents = cgImage
+            CATransaction.commit()
+        }
+    }
+
     private final class SessionPanelView: NSView {
         weak var owner: ScrollCaptureSessionForm?
+        let previewHostView: PreviewCanvasHostView
+
+        init(frame: NSRect, previewRect: NSRect) {
+            self.previewHostView = PreviewCanvasHostView(frame: previewRect)
+            super.init(frame: frame)
+            self.wantsLayer = true
+            self.layer?.cornerRadius = 12.0
+            self.layer?.cornerCurve = .continuous
+            self.layer?.masksToBounds = true
+            self.addSubview(previewHostView)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
 
         override var isFlipped: Bool { true }
         override var acceptsFirstResponder: Bool { true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
@@ -137,27 +223,6 @@ public final class ScrollCaptureSessionForm: NSPanel {
             let headerInner = NSRect(x: pad, y: 0, width: bounds.width - pad * 2, height: 32)
             UiTheme.drawCenteredText(title, in: headerInner, font: UiTheme.fontPx(13, bold: true), color: UiTheme.textPrimary, alignment: .left)
             UiTheme.drawCenteredText(owner.dimensionText, in: headerInner, font: UiTheme.fontPx(12, bold: false), color: UiTheme.textSecondary, alignment: .right)
-
-            UiTheme.fillAndStrokeRoundedRect(
-                owner.previewCanvasRect,
-                radius: 5,
-                fillColor: UiTheme.canvasBg,
-                strokeColor: UiTheme.borderSubtle,
-                lineWidth: 1.0
-            )
-
-            if let previewImg = owner.latestPreviewImage {
-                let px = owner.previewCanvasRect.origin.x + (owner.previewCanvasRect.width - previewImg.size.width) / 2.0
-                let py = owner.previewCanvasRect.origin.y + (owner.previewCanvasRect.height - previewImg.size.height) / 2.0
-                previewImg.draw(
-                    in: NSRect(x: px, y: py, width: previewImg.size.width, height: previewImg.size.height),
-                    from: .zero,
-                    operation: .sourceOver,
-                    fraction: 1.0,
-                    respectFlipped: true,
-                    hints: nil
-                )
-            }
 
             let btnFont = UiTheme.fontPx(12, bold: false)
             UiTheme.drawPillButton(
@@ -201,14 +266,21 @@ public final class ScrollCaptureSessionForm: NSPanel {
             } else {
                 NSCursor.arrow.set()
             }
-            needsDisplay = true
+            setNeedsDisplay(NSRect(x: 0, y: bounds.height - 40, width: bounds.width, height: 40))
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            guard let owner = owner else { return }
+            owner.mousePos = NSPoint(x: -100, y: -100)
+            NSCursor.arrow.set()
+            setNeedsDisplay(NSRect(x: 0, y: bounds.height - 40, width: bounds.width, height: 40))
         }
 
         override func mouseDown(with event: NSEvent) {
             guard let owner = owner else { return }
             let pt = convert(event.locationInWindow, from: nil)
             if owner.headerDragRect.contains(pt) {
-                owner.draggingPanel = true
+                owner.setDraggingPanel(true)
                 owner.dragStartScreenPt = NSEvent.mouseLocation
                 owner.winStartOrigin = owner.frame.origin
                 return
@@ -236,7 +308,11 @@ public final class ScrollCaptureSessionForm: NSPanel {
         }
 
         override func mouseUp(with event: NSEvent) {
-            owner?.draggingPanel = false
+            guard let owner = owner else { return }
+            if owner.draggingPanel {
+                owner.setDraggingPanel(false)
+                owner.refreshPreviewMetrics()
+            }
         }
     }
 
@@ -270,12 +346,36 @@ public final class ScrollCaptureSessionForm: NSPanel {
 
         self.dimensionText = String(format: "%d × %d", Int(captureRectTopDown.width), Int(captureRectTopDown.height))
 
-        let view = SessionPanelView(frame: NSRect(x: 0, y: 0, width: panelW, height: panelH))
+        let view = SessionPanelView(
+            frame: NSRect(x: 0, y: 0, width: panelW, height: panelH),
+            previewRect: previewCanvasRect
+        )
         view.owner = self
+        self.panelViewRef = view
         self.contentView = view
+        refreshPreviewMetrics()
     }
 
     override public var canBecomeKey: Bool { false }
+    override public var canBecomeMain: Bool { false }
+
+    fileprivate func setDraggingPanel(_ dragging: Bool) {
+        draggingPanel = dragging
+        frameLock.lock()
+        isDraggingPanelAtomic = dragging
+        frameLock.unlock()
+    }
+
+    fileprivate func refreshPreviewMetrics() {
+        let scale = max(1.0, self.backingScaleFactor)
+        let boxW = max(24, Int(((previewCanvasRect.width - 6.0) * scale).rounded()))
+        let boxH = max(24, Int(((previewCanvasRect.height - 6.0) * scale).rounded()))
+        frameLock.lock()
+        previewScale = scale
+        previewBoxPxW = boxW
+        previewBoxPxH = boxH
+        frameLock.unlock()
+    }
 
     private func computeLayoutRects(width: CGFloat, height: CGFloat) {
         let pad: CGFloat = 8
@@ -330,8 +430,11 @@ public final class ScrollCaptureSessionForm: NSPanel {
         self.onSessionFinished = completion
         borderOverlay.orderFrontRegardless()
         self.orderFrontRegardless()
+        refreshPreviewMetrics()
 
-        captureAndProcessFrame()
+        frameLock.lock()
+        lastProgressUptime = ProcessInfo.processInfo.systemUptime
+        frameLock.unlock()
 
         keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             self?.handleKeyEvent(event)
@@ -343,9 +446,169 @@ public final class ScrollCaptureSessionForm: NSPanel {
             return event
         }
 
-        captureTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            self?.onCaptureTimerTick()
+        // Start continuous ScreenCaptureKit SCStream (30 FPS max, IOSurface-backed, zero main-thread blocking)
+        let stream = ScreenCapturer.makeLiveRegionStream(
+            topDownRect: captureRectTopDown,
+            maxFPS: 30,
+            shouldAcceptFrame: { [weak self] in
+                guard let self = self else { return false }
+                self.frameLock.lock()
+                let accept = !self.sessionCompletedAtomic && !self.isDraggingPanelAtomic
+                self.frameLock.unlock()
+                return accept
+            },
+            onFrame: { [weak self] frame in
+                self?.enqueueCapturedFrame(frame)
+            },
+            onFallbackNeeded: { [weak self] in
+                DispatchQueue.main.async {
+                    self?.startFallbackPollingIfNeeded()
+                }
+            }
+        )
+        self.liveStream = stream
+        stream.start()
+
+        // Watchdog: if SCStream has not delivered an initial frame within 320ms, activate background polling fallback
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.isCompleted else { return }
+            self.frameLock.lock()
+            let gotFrame = self.hasReceivedAnyFrame
+            self.frameLock.unlock()
+            if !gotFrame {
+                self.startFallbackPollingIfNeeded()
+            }
         }
+        self.streamWatchdog = watchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: watchdog)
+    }
+
+    private func startFallbackPollingIfNeeded() {
+        guard !isCompleted, fallbackTimer == nil else { return }
+        liveStream?.stop()
+        liveStream = nil
+
+        triggerAsyncFallbackCapture()
+        fallbackTimer = Timer.scheduledTimer(withTimeInterval: 0.045, repeats: true) { [weak self] _ in
+            self?.triggerAsyncFallbackCapture()
+        }
+    }
+
+    private func triggerAsyncFallbackCapture() {
+        frameLock.lock()
+        if sessionCompletedAtomic || isDraggingPanelAtomic || fallbackCaptureInFlight {
+            frameLock.unlock()
+            return
+        }
+        fallbackCaptureInFlight = true
+        frameLock.unlock()
+
+        let rect = self.captureRectTopDown
+        fallbackCaptureQueue.async { [weak self] in
+            guard let self = self else { return }
+            let frame = ScreenCapturer.captureRegion(rect)
+            self.frameLock.lock()
+            self.fallbackCaptureInFlight = false
+            self.frameLock.unlock()
+            self.enqueueCapturedFrame(frame)
+        }
+    }
+
+    /// Latest-frame-wins backpressure: if stitchQueue is currently busy, replaces the single pending slot
+    /// so frames never queue up and latency stays minimal.
+    private func enqueueCapturedFrame(_ frame: RawBitmap) {
+        frameLock.lock()
+        if sessionCompletedAtomic || isDraggingPanelAtomic {
+            frameLock.unlock()
+            return
+        }
+        hasReceivedAnyFrame = true
+        pendingFrame = frame
+        if stitchWorkerActive {
+            frameLock.unlock()
+            return
+        }
+        stitchWorkerActive = true
+        frameLock.unlock()
+
+        stitchQueue.async { [weak self] in
+            self?.drainPendingFrames()
+        }
+    }
+
+    private func drainPendingFrames() {
+        while true {
+            frameLock.lock()
+            if sessionCompletedAtomic {
+                pendingFrame = nil
+                stitchWorkerActive = false
+                frameLock.unlock()
+                return
+            }
+            guard let nextFrame = pendingFrame else {
+                stitchWorkerActive = false
+                frameLock.unlock()
+                return
+            }
+            pendingFrame = nil
+            let boxW = previewBoxPxW
+            let boxH = previewBoxPxH
+            let scale = previewScale
+            frameLock.unlock()
+
+            let res = engine.pushFrame(nextFrame)
+
+            if res.status == .firstFrame || res.status == .stitched {
+                let now = ProcessInfo.processInfo.systemUptime
+                let totalW = direction == .vertical ? engine.crossDimension : res.totalLength
+                let totalH = direction == .vertical ? res.totalLength : engine.crossDimension
+                let dimStr = String(format: "%d × %d", totalW, totalH)
+                let fCount = res.frameCount
+                let preview = engine.renderPreviewCGImage(boxW: boxW, boxH: boxH, scaleFactor: scale)
+
+                frameLock.lock()
+                lastProgressUptime = now
+                let done = sessionCompletedAtomic
+                frameLock.unlock()
+
+                if !done {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.applyLivePreviewUpdate(
+                            dimText: dimStr,
+                            frameCount: fCount,
+                            preview: preview,
+                            scale: scale
+                        )
+                    }
+                }
+            } else if res.status == .maxLengthReached {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, !self.isCompleted else { return }
+                    if self.autoScrolling { self.toggleAutoScroll() }
+                    self.contentView?.needsDisplay = true
+                }
+            }
+        }
+    }
+
+    private func applyLivePreviewUpdate(
+        dimText: String,
+        frameCount: Int,
+        preview: (cgImage: CGImage, logicalWidth: CGFloat, logicalHeight: CGFloat)?,
+        scale: CGFloat
+    ) {
+        guard !isCompleted else { return }
+        dimensionText = dimText
+        stitchedFrameCount = frameCount
+        if let p = preview {
+            panelViewRef?.previewHostView.updatePreview(
+                cgImage: p.cgImage,
+                logicalWidth: p.logicalWidth,
+                logicalHeight: p.logicalHeight,
+                scale: scale
+            )
+        }
+        panelViewRef?.setNeedsDisplay(headerDragRect)
     }
 
     @discardableResult
@@ -353,7 +616,7 @@ public final class ScrollCaptureSessionForm: NSPanel {
         if event.keyCode == 53 { // Escape
             if autoScrolling {
                 toggleAutoScroll()
-            } else if engine.frameCount > 1 {
+            } else if stitchedFrameCount > 1 {
                 completeWithAction(.openEditor)
             } else {
                 completeWithAction(.cancelled)
@@ -383,85 +646,64 @@ public final class ScrollCaptureSessionForm: NSPanel {
 
     fileprivate func toggleAutoScroll() {
         autoScrolling.toggle()
-        autoScrollTickCounter = 0
-        noMoveAutoCount = 0
+        autoScrollTick = 0
+        horizMethodSwitches = 0
         if autoScrolling {
+            frameLock.lock()
+            lastProgressUptime = ProcessInfo.processInfo.systemUptime
+            frameLock.unlock()
+
             let targetPt = getScrollTargetPointTopDown()
             let curTopDown = ScreenCapturer.mouseLocationTopDown()
             let panelTopDown = ScreenCapturer.cocoaToTopDown(self.frame)
             if !captureRectTopDown.contains(curTopDown) || panelTopDown.contains(curTopDown) {
                 ScreenCapturer.warpMouseCursor(topDownPoint: targetPt)
             }
+
+            autoScrollTimer?.invalidate()
+            autoScrollTimer = Timer.scheduledTimer(withTimeInterval: Self.autoScrollInterval, repeats: true) { [weak self] _ in
+                self?.onAutoScrollTick()
+            }
+        } else {
+            autoScrollTimer?.invalidate()
+            autoScrollTimer = nil
         }
-        contentView?.needsDisplay = true
+        panelViewRef?.setNeedsDisplay(NSRect(x: 0, y: frame.height - 40, width: frame.width, height: 40))
     }
 
-    private func onCaptureTimerTick() {
-        guard !isCompleted else { return }
+    private func onAutoScrollTick() {
+        guard !isCompleted, autoScrolling else {
+            autoScrollTimer?.invalidate()
+            autoScrollTimer = nil
+            return
+        }
+        guard !draggingPanel else { return }
 
-        if autoScrolling {
-            autoScrollTickCounter += 1
-            if autoScrollTickCounter % Self.autoScrollTickModulo == 1 {
-                if !draggingPanel {
-                    if direction == .vertical {
-                        ScreenCapturer.sendVerticalWheel(wheelDelta: -Self.autoScrollWheelAmount)
-                    } else {
-                        ScreenCapturer.sendHorizontalScroll(amount: Self.autoScrollWheelAmount, method: horizMethod)
-                    }
-                }
-                return
-            }
-            if autoScrollTickCounter % Self.autoScrollTickModulo != 0 {
-                return
+        autoScrollTick += 1
+        if direction == .vertical {
+            ScreenCapturer.sendVerticalWheel(wheelDelta: -Self.autoScrollStepPx)
+        } else {
+            if horizMethod != .rightArrowKey || (autoScrollTick % 4 == 1) {
+                ScreenCapturer.sendHorizontalScroll(amount: Self.autoScrollStepPx, method: horizMethod)
             }
         }
 
-        if !draggingPanel {
-            captureAndProcessFrame()
-        }
-    }
+        let now = ProcessInfo.processInfo.systemUptime
+        frameLock.lock()
+        let lastProg = lastProgressUptime
+        frameLock.unlock()
 
-    private func captureAndProcessFrame() {
-        let frame = ScreenCapturer.captureRegion(captureRectTopDown)
-        let res = engine.pushFrame(frame)
-
-        if res.status == .firstFrame || res.status == .stitched {
-            noMoveAutoCount = 0
-            let totalW = direction == .vertical ? engine.crossDimension : res.totalLength
-            let totalH = direction == .vertical ? res.totalLength : engine.crossDimension
-
-            dimensionText = String(format: "%d × %d", totalW, totalH)
-            updateLivePreview()
-            contentView?.needsDisplay = true
-        } else if res.status == .maxLengthReached {
-            if autoScrolling { toggleAutoScroll() }
-            contentView?.needsDisplay = true
-        } else if res.status == .noMovement || res.status == .lowConfidence {
-            if autoScrolling {
-                noMoveAutoCount += 1
-                if direction == .horizontal {
-                    if noMoveAutoCount == 2 || noMoveAutoCount == 4 || noMoveAutoCount == 6 {
-                        let nextRaw = (horizMethod.rawValue + 1) % 4
-                        horizMethod = HorizontalScrollMethod(rawValue: nextRaw) ?? .nativeHWheel
-                    } else if noMoveAutoCount >= 10 {
-                        autoScrolling = false
-                        contentView?.needsDisplay = true
-                    }
-                } else if noMoveAutoCount >= 8 {
-                    autoScrolling = false
-                    contentView?.needsDisplay = true
-                }
+        let stalledSeconds = now - lastProg
+        if direction == .horizontal {
+            if horizMethodSwitches < 3 && stalledSeconds >= 0.55 * Double(horizMethodSwitches + 1) {
+                horizMethodSwitches += 1
+                let nextRaw = (horizMethod.rawValue + 1) % 4
+                horizMethod = HorizontalScrollMethod(rawValue: nextRaw) ?? .nativeHWheel
+            } else if stalledSeconds >= 2.4 {
+                toggleAutoScroll()
             }
-        }
-    }
-
-    private func updateLivePreview() {
-        let scale = max(1.0, self.backingScaleFactor)
-        let boxW = max(24, Int(((previewCanvasRect.width - 6) * scale).rounded()))
-        let boxH = max(24, Int(((previewCanvasRect.height - 6) * scale).rounded()))
-        if let thumb = engine.renderPreviewThumbnail(boxW: boxW, boxH: boxH) {
-            thumb.scaleFactor = scale
-            latestPreviewImage = thumb.toNSImage()
+        } else if stalledSeconds >= 1.6 {
+            toggleAutoScroll()
         }
     }
 
@@ -470,20 +712,40 @@ public final class ScrollCaptureSessionForm: NSPanel {
         isCompleted = true
         NSCursor.arrow.set()
 
-        captureTimer?.invalidate()
-        captureTimer = nil
+        frameLock.lock()
+        sessionCompletedAtomic = true
+        pendingFrame = nil
+        frameLock.unlock()
+
+        streamWatchdog?.cancel()
+        streamWatchdog = nil
+        liveStream?.stop()
+        liveStream = nil
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+        autoScrollTimer?.invalidate()
+        autoScrollTimer = nil
+
         if let km = keyMonitor { NSEvent.removeMonitor(km); keyMonitor = nil }
         if let lkm = localKeyMonitor { NSEvent.removeMonitor(lkm); localKeyMonitor = nil }
 
         borderOverlay.orderOut(nil)
         self.orderOut(nil)
 
-        exitAction = action
-        if action != .cancelled {
-            finalStitchedBitmap = engine.renderStitchedBitmap()
-        } else {
-            finalStitchedBitmap = nil
+        // Drain any currently in-flight frame on stitchQueue so engine access is strictly synchronized
+        var rendered: RawBitmap? = nil
+        stitchQueue.sync {
+            if action != .cancelled {
+                if self.engine.frameCount == 0 {
+                    let initial = ScreenCapturer.captureRegion(self.captureRectTopDown)
+                    _ = self.engine.pushFrame(initial)
+                }
+                rendered = self.engine.renderStitchedBitmap()
+            }
         }
+
+        exitAction = action
+        finalStitchedBitmap = rendered
 
         let callback = onSessionFinished
         onSessionFinished = nil

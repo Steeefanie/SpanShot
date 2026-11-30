@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreVideo
 import Foundation
 
 /// High-performance 32-bit BGRA top-down bitmap buffer (byte 0 = B, byte 1 = G, byte 2 = R, byte 3 = A).
@@ -31,6 +32,16 @@ public final class RawBitmap {
         self.pixels.initialize(repeating: 0, count: totalBytes)
     }
 
+    private init(uninitializedWidth width: Int, height: Int, scaleFactor: CGFloat = 1.0) {
+        let w = max(1, width)
+        let h = max(1, height)
+        self.width = w
+        self.height = h
+        self.stride = w * 4
+        self.scaleFactor = max(1.0, scaleFactor)
+        self.pixels = UnsafeMutablePointer<UInt8>.allocate(capacity: self.stride * h)
+    }
+
     deinit {
         pixels.deallocate()
     }
@@ -56,8 +67,31 @@ public final class RawBitmap {
         }
     }
 
+    public convenience init?(pixelBuffer: CVPixelBuffer, scaleFactor: CGFloat = 1.0) {
+        let w = CVPixelBufferGetWidth(pixelBuffer)
+        let h = CVPixelBufferGetHeight(pixelBuffer)
+        guard w > 0 && h > 0 else { return nil }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let baseAddr = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let srcBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let srcPtr = baseAddr.assumingMemoryBound(to: UInt8.self)
+
+        self.init(uninitializedWidth: w, height: h, scaleFactor: scaleFactor)
+        let rowBytes = w * 4
+        if srcBytesPerRow == rowBytes {
+            memcpy(self.pixels, srcPtr, rowBytes * h)
+        } else {
+            for y in 0..<h {
+                memcpy(self.pixels + y * self.stride, srcPtr + y * srcBytesPerRow, rowBytes)
+            }
+        }
+    }
+
     public func clone() -> RawBitmap {
-        let copy = RawBitmap(width: width, height: height, scaleFactor: scaleFactor)
+        let copy = RawBitmap(uninitializedWidth: width, height: height, scaleFactor: scaleFactor)
         memcpy(copy.pixels, pixels, stride * height)
         return copy
     }
@@ -208,22 +242,55 @@ public final class RawBitmap {
 
     public func drawScaledFrom(src: RawBitmap, srcX: Int, srcY: Int, srcW: Int, srcH: Int, dstX: Int, dstY: Int, dstW: Int, dstH: Int) {
         guard srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0 else { return }
+        let srcMaxX = src.width - 1
+        let srcMaxY = src.height - 1
+        let useBox2x2 = (srcW >= dstW * 2) || (srcH >= dstH * 2)
+
+        if !useBox2x2 {
+            for ry in 0..<dstH {
+                let dy = dstY + ry
+                if dy < 0 || dy >= self.height { continue }
+                let sy = min(srcMaxY, max(0, srcY + (ry * srcH) / dstH))
+                let srcRow = src.pixels + sy * src.stride
+                let dstRow = self.pixels + dy * self.stride
+                for rx in 0..<dstW {
+                    let dx = dstX + rx
+                    if dx < 0 || dx >= self.width { continue }
+                    let sx = min(srcMaxX, max(0, srcX + (rx * srcW) / dstW))
+                    let sOff = sx * 4
+                    let dOff = dx * 4
+                    dstRow[dOff] = srcRow[sOff]
+                    dstRow[dOff + 1] = srcRow[sOff + 1]
+                    dstRow[dOff + 2] = srcRow[sOff + 2]
+                    dstRow[dOff + 3] = srcRow[sOff + 3]
+                }
+            }
+            return
+        }
+
+        // Fast 2x2 area-averaged downsampling prevents text shimmer during live scrolling preview
+        let halfStepX = max(1, srcW / (dstW * 2))
+        let halfStepY = max(1, srcH / (dstH * 2))
         for ry in 0..<dstH {
             let dy = dstY + ry
             if dy < 0 || dy >= self.height { continue }
-            let sy = min(src.height - 1, max(0, srcY + (ry * srcH) / dstH))
-            let srcRow = src.pixels + sy * src.stride
+            let sy0 = min(srcMaxY, max(0, srcY + (ry * srcH) / dstH))
+            let sy1 = min(srcMaxY, sy0 + halfStepY)
+            let srcRow0 = src.pixels + sy0 * src.stride
+            let srcRow1 = src.pixels + sy1 * src.stride
             let dstRow = self.pixels + dy * self.stride
             for rx in 0..<dstW {
                 let dx = dstX + rx
                 if dx < 0 || dx >= self.width { continue }
-                let sx = min(src.width - 1, max(0, srcX + (rx * srcW) / dstW))
-                let sOff = sx * 4
+                let sx0 = min(srcMaxX, max(0, srcX + (rx * srcW) / dstW))
+                let sx1 = min(srcMaxX, sx0 + halfStepX)
+                let o0 = sx0 * 4
+                let o1 = sx1 * 4
                 let dOff = dx * 4
-                dstRow[dOff] = srcRow[sOff]
-                dstRow[dOff + 1] = srcRow[sOff + 1]
-                dstRow[dOff + 2] = srcRow[sOff + 2]
-                dstRow[dOff + 3] = srcRow[sOff + 3]
+                dstRow[dOff] = UInt8((Int(srcRow0[o0]) + Int(srcRow0[o1]) + Int(srcRow1[o0]) + Int(srcRow1[o1]) + 2) >> 2)
+                dstRow[dOff + 1] = UInt8((Int(srcRow0[o0 + 1]) + Int(srcRow0[o1 + 1]) + Int(srcRow1[o0 + 1]) + Int(srcRow1[o1 + 1]) + 2) >> 2)
+                dstRow[dOff + 2] = UInt8((Int(srcRow0[o0 + 2]) + Int(srcRow0[o1 + 2]) + Int(srcRow1[o0 + 2]) + Int(srcRow1[o1 + 2]) + 2) >> 2)
+                dstRow[dOff + 3] = 255
             }
         }
     }

@@ -1,5 +1,7 @@
 import AppKit
 import CoreGraphics
+import CoreMedia
+import CoreVideo
 import CryptoKit
 import Foundation
 import ScreenCaptureKit
@@ -313,15 +315,26 @@ public enum ScreenCapturer {
         return (fallback, true)
     }
 
+    private static func makeExcludedAppFilter(
+        display: SCDisplay,
+        content: SCShareableContent,
+        myPID: pid_t
+    ) -> SCContentFilter {
+        if let myApp = content.applications.first(where: { $0.processID == myPID }) {
+            return SCContentFilter(display: display, excludingApplications: [myApp], exceptingWindows: [])
+        }
+        let excludedWindows = content.windows.filter { win in
+            win.owningApplication?.processID == myPID
+        }
+        return SCContentFilter(display: display, excludingWindows: excludedWindows)
+    }
+
     private static func captureViaScreenCaptureKit(rect: CGRect, scaleHint: CGFloat) -> RawBitmap? {
         guard let content = getShareableContent(), !content.displays.isEmpty else {
             return nil
         }
 
         let myPID = ProcessInfo.processInfo.processIdentifier
-        let excludedWindows = content.windows.filter { win in
-            win.owningApplication?.processID == myPID
-        }
 
         // Find all displays that intersect `rect`
         let intersecting = content.displays.filter { disp in
@@ -339,11 +352,12 @@ public enum ScreenCapturer {
             let subGlobal = rect.intersection(disp.frame).integral
             if abs(subGlobal.width - rect.width) < 1.5 && abs(subGlobal.height - rect.height) < 1.5 {
                 let scale = backingScaleForDisplay(disp.displayID)
+                let filter = makeExcludedAppFilter(display: disp, content: content, myPID: myPID)
                 return captureSingleDisplaySlice(
                     display: disp,
                     globalSubRect: subGlobal,
                     scale: scale,
-                    excludedWindows: excludedWindows
+                    filter: filter
                 )
             }
         }
@@ -363,11 +377,12 @@ public enum ScreenCapturer {
         for disp in intersecting {
             let subGlobal = rect.intersection(disp.frame).integral
             guard subGlobal.width >= 1 && subGlobal.height >= 1 else { continue }
+            let filter = makeExcludedAppFilter(display: disp, content: content, myPID: myPID)
             if let subBmp = captureSingleDisplaySlice(
                 display: disp,
                 globalSubRect: subGlobal,
                 scale: maxScale,
-                excludedWindows: excludedWindows
+                filter: filter
             ) {
                 let dstX = Int(((subGlobal.origin.x - rect.origin.x) * maxScale).rounded())
                 let dstY = Int(((subGlobal.origin.y - rect.origin.y) * maxScale).rounded())
@@ -391,7 +406,7 @@ public enum ScreenCapturer {
         display: SCDisplay,
         globalSubRect: CGRect,
         scale: CGFloat,
-        excludedWindows: [SCWindow]
+        filter: SCContentFilter
     ) -> RawBitmap? {
         let dispFrame = display.frame
         let localRect = CGRect(
@@ -401,7 +416,6 @@ public enum ScreenCapturer {
             height: globalSubRect.height
         )
 
-        let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
         let config = SCStreamConfiguration()
         config.sourceRect = localRect
         config.width = max(1, Int((localRect.width * scale).rounded()))
@@ -429,6 +443,33 @@ public enum ScreenCapturer {
         let actualScaleY = CGFloat(cgImg.height) / max(1.0, localRect.height)
         let finalScale = max(1.0, (((actualScaleX + actualScaleY) * 0.5) * 100.0).rounded() / 100.0)
         return RawBitmap(cgImage: cgImg, scaleFactor: finalScale)
+    }
+
+    /// Creates a continuous low-latency ScreenCaptureKit `SCStream` for real-time scrolling capture.
+    /// Streams IOSurface-backed BGRA frames directly off the main thread with near-zero WindowServer overhead,
+    /// automatically invoking `onFallbackNeeded` if the region spans multiple displays or streaming fails.
+    public static func makeLiveRegionStream(
+        topDownRect: CGRect,
+        maxFPS: Int = 30,
+        shouldAcceptFrame: @escaping () -> Bool,
+        onFrame: @escaping (RawBitmap) -> Void,
+        onFallbackNeeded: @escaping () -> Void
+    ) -> LiveRegionCaptureStream {
+        return LiveRegionCaptureStream(
+            topDownRect: topDownRect.integral,
+            maxFPS: maxFPS,
+            shouldAcceptFrame: shouldAcceptFrame,
+            onFrame: onFrame,
+            onFallbackNeeded: onFallbackNeeded
+        )
+    }
+
+    internal static func displayBackingScale(_ displayID: CGDirectDisplayID) -> CGFloat {
+        return backingScaleForDisplay(displayID)
+    }
+
+    internal static func makeAppExclusionFilter(display: SCDisplay, content: SCShareableContent) -> SCContentFilter {
+        return makeExcludedAppFilter(display: display, content: content, myPID: ProcessInfo.processInfo.processIdentifier)
     }
 
     /// Enumerates visible application windows in top-down global screen coordinates (front-to-back Z-order).
@@ -705,6 +746,190 @@ public enum ScreenCapturer {
                 down.post(tap: .cghidEventTap)
                 up.post(tap: .cghidEventTap)
             }
+        }
+    }
+}
+
+/// Persistent ScreenCaptureKit `SCStream` for real-time scrolling capture.
+/// Eliminates the 50-120ms per-frame setup/teardown overhead of repeated `SCScreenshotManager` calls
+/// and delivers BGRA `CVPixelBuffer`s directly off the main thread only when screen content updates.
+public final class LiveRegionCaptureStream: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let topDownRect: CGRect
+    private let maxFPS: Int
+    private let streamQueue = DispatchQueue(label: "com.steeefanie.spanshot.livestream", qos: .userInteractive)
+    private let lock = NSLock()
+
+    private var stream: SCStream?
+    private var stopped = false
+    private var fallbackTriggered = false
+    private var expectedLogicalWidth: CGFloat = 1.0
+    private var expectedLogicalHeight: CGFloat = 1.0
+
+    private var shouldAcceptFrame: (() -> Bool)?
+    private var onFrame: ((RawBitmap) -> Void)?
+    private var onFallbackNeeded: (() -> Void)?
+
+    public init(
+        topDownRect: CGRect,
+        maxFPS: Int = 30,
+        shouldAcceptFrame: @escaping () -> Bool,
+        onFrame: @escaping (RawBitmap) -> Void,
+        onFallbackNeeded: @escaping () -> Void
+    ) {
+        self.topDownRect = topDownRect.integral
+        self.maxFPS = max(1, min(60, maxFPS))
+        self.shouldAcceptFrame = shouldAcceptFrame
+        self.onFrame = onFrame
+        self.onFallbackNeeded = onFallbackNeeded
+        super.init()
+    }
+
+    public func start() {
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, _ in
+            guard let self = self else { return }
+
+            self.lock.lock()
+            let alreadyStopped = self.stopped
+            self.lock.unlock()
+            if alreadyStopped { return }
+
+            guard let content = content, !content.displays.isEmpty else {
+                self.triggerFallbackOnce()
+                return
+            }
+
+            let intersecting = content.displays.filter { disp in
+                let inter = self.topDownRect.intersection(disp.frame)
+                return !inter.isNull && inter.width >= 1 && inter.height >= 1
+            }
+
+            // Single-display fast path; multi-display selection falls back cleanly to async composite polling
+            guard intersecting.count == 1 else {
+                self.triggerFallbackOnce()
+                return
+            }
+
+            let disp = intersecting[0]
+            let subGlobal = self.topDownRect.intersection(disp.frame).integral
+            guard abs(subGlobal.width - self.topDownRect.width) < 1.5,
+                  abs(subGlobal.height - self.topDownRect.height) < 1.5 else {
+                self.triggerFallbackOnce()
+                return
+            }
+
+            let localRect = CGRect(
+                x: subGlobal.origin.x - disp.frame.origin.x,
+                y: subGlobal.origin.y - disp.frame.origin.y,
+                width: subGlobal.width,
+                height: subGlobal.height
+            )
+            let scale = ScreenCapturer.displayBackingScale(disp.displayID)
+            let filter = ScreenCapturer.makeAppExclusionFilter(display: disp, content: content)
+
+            let config = SCStreamConfiguration()
+            config.sourceRect = localRect
+            config.width = max(1, Int((localRect.width * scale).rounded()))
+            config.height = max(1, Int((localRect.height * scale).rounded()))
+            config.scalesToFit = true
+            config.showsCursor = false
+            config.captureResolution = .best
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.maxFPS))
+            config.queueDepth = 3
+
+            let scStream = SCStream(filter: filter, configuration: config, delegate: self)
+            do {
+                try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.streamQueue)
+            } catch {
+                self.triggerFallbackOnce()
+                return
+            }
+
+            self.lock.lock()
+            if self.stopped {
+                self.lock.unlock()
+                return
+            }
+            self.expectedLogicalWidth = max(1.0, localRect.width)
+            self.expectedLogicalHeight = max(1.0, localRect.height)
+            self.stream = scStream
+            self.lock.unlock()
+
+            scStream.startCapture { [weak self] error in
+                guard let self = self else { return }
+                if error != nil {
+                    self.triggerFallbackOnce()
+                }
+            }
+        }
+    }
+
+    public func stop() {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        stopped = true
+        let activeStream = stream
+        stream = nil
+        shouldAcceptFrame = nil
+        onFrame = nil
+        onFallbackNeeded = nil
+        lock.unlock()
+
+        if let s = activeStream {
+            s.stopCapture { _ in }
+        }
+    }
+
+    private func triggerFallbackOnce() {
+        lock.lock()
+        if stopped || fallbackTriggered {
+            lock.unlock()
+            return
+        }
+        fallbackTriggered = true
+        let cb = onFallbackNeeded
+        lock.unlock()
+        cb?()
+    }
+
+    public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        triggerFallbackOnce()
+    }
+
+    public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
+
+        if let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let attachments = attachmentsArray.first,
+           let rawStatus = attachments[.status] as? Int,
+           let status = SCFrameStatus(rawValue: rawStatus) {
+            guard status == .complete else { return }
+        }
+
+        lock.lock()
+        let isStopped = stopped
+        let accept = shouldAcceptFrame?() ?? true
+        let handler = onFrame
+        let logW = expectedLogicalWidth
+        let logH = expectedLogicalHeight
+        lock.unlock()
+
+        guard !isStopped, accept, let handler = handler else { return }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        let pbW = CVPixelBufferGetWidth(pixelBuffer)
+        let pbH = CVPixelBufferGetHeight(pixelBuffer)
+        guard pbW > 0 && pbH > 0 else { return }
+
+        let scaleX = CGFloat(pbW) / max(1.0, logW)
+        let scaleY = CGFloat(pbH) / max(1.0, logH)
+        let finalScale = max(1.0, (((scaleX + scaleY) * 0.5) * 100.0).rounded() / 100.0)
+
+        if let bmp = RawBitmap(pixelBuffer: pixelBuffer, scaleFactor: finalScale) {
+            handler(bmp)
         }
     }
 }
