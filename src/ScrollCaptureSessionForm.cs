@@ -99,6 +99,7 @@ namespace SpanShot
         private readonly System.Windows.Forms.Timer _uiTimer;
         private readonly int _previewBoxW;
         private readonly int _previewBoxH;
+        private double _captureDpiScale = 1.0;
 
         // Background capture & stitching worker state
         private Thread _workerThread;
@@ -277,6 +278,20 @@ namespace SpanShot
             NativeMethods.EnsureTopMost(_borderOverlay.Handle);
             NativeMethods.EnsureTopMost(Handle);
 
+            _captureDpiScale = Math.Max(1.0, UiTheme.DpiScale);
+            try
+            {
+                if (_borderOverlay != null && _borderOverlay.IsHandleCreated)
+                {
+                    uint winDpi = NativeMethods.GetDpiForWindow(_borderOverlay.Handle);
+                    if (winDpi >= 72 && winDpi <= 576)
+                    {
+                        _captureDpiScale = Math.Max(1.0, winDpi / 96.0);
+                    }
+                }
+            }
+            catch { }
+
             StartCaptureWorker();
             _uiTimer.Start();
         }
@@ -336,7 +351,7 @@ namespace SpanShot
                         if (!hasPrevRaw || !ScreenCapturer.AreBitmapsIdentical(capCurr, capPrev))
                         {
                             didStitchWork = true;
-                            StitchResult res = _engine.PushFrame(capCurr);
+                            StitchResult res = _engine.PushFrame(capCurr, _captureDpiScale);
 
                             // Swap reusable capture buffers so capPrev always holds the most recently processed raw frame
                             Bitmap tmp = capPrev;
@@ -732,7 +747,7 @@ namespace SpanShot
                     {
                         using (Bitmap fallback = ScreenCapturer.CaptureRegion(_captureRect))
                         {
-                            _engine.PushFrame(fallback);
+                            _engine.PushFrame(fallback, _captureDpiScale);
                         }
                     }
                     catch { }

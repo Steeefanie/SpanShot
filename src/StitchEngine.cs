@@ -61,10 +61,11 @@ namespace SpanShot
         private Bitmap _prevBitmap;
 
         private readonly List<CanvasStrip> _strips = new List<CanvasStrip>();
-        private readonly Stack<HistorySnapshot> _undoStack = new Stack<HistorySnapshot>();
+        private readonly List<HistorySnapshot> _undoStack = new List<HistorySnapshot>();
 
         private int _crossDimension;
         private int _primaryFrameDimension;
+        private int _pxScale = 1;
         private int _globalOffset;
         private int _totalCanvasLength;
         private int _frameCount;
@@ -74,6 +75,11 @@ namespace SpanShot
         private int _consecutiveLowConfidence;
         private NormalizedFrame _lastUnmatchedFrame;
         private Bitmap _lastUnmatchedBitmap;
+
+        // 2D viewport-fixed overlay detection (floating FABs, "scroll to bottom" buttons, sticky headers/footers, mid-screen widgets)
+        private ViewportStaticMap _staticMap;
+        private Bitmap _staticAnchorBitmap;
+        private int _staticAnchorGlobalOffset;
 
         // O(1) incremental low-resolution preview canvas
         private Bitmap _previewCanvas;
@@ -88,6 +94,7 @@ namespace SpanShot
             public int Length;
             public Bitmap Bitmap;
             public int SrcOffset;
+            public int FrameGlobalOffset;
         }
 
         private struct HistorySnapshot
@@ -105,6 +112,487 @@ namespace SpanShot
         {
             public int Start;
             public int End;
+        }
+
+        /// <summary>
+        /// 2D block-level viewport static overlay detector.
+        /// Identifies ANY viewport-fixed UI (partial-width floating buttons like "scroll to bottom ↓" / "back to top ↑",
+        /// floating top pills, mid-screen FABs, translucent frosted navbars, padded sticky footers/input boxes) by detecting
+        /// blocks that remain stationary across scroll frames (stayDiff small) while differing from rigidly scrolled content (moveDiff large).
+        /// </summary>
+        internal sealed class ViewportStaticMap
+        {
+            public readonly ScrollDirection Direction;
+            public readonly int PrimaryLen;
+            public readonly int CrossLen;
+            public readonly int PxScale;
+            public readonly int BlockSize;
+            public readonly int GridP;
+            public readonly int GridC;
+
+            public readonly sbyte[] StaticScore;
+            public readonly bool[] LaneHasScrolling;
+            public readonly bool[] LanePatchable;
+            public readonly bool[] ConfirmedRaw;
+            public readonly bool[] DilatedMask;
+            public readonly bool[] EffectiveMask;
+            public readonly int[] PrimaryOverlayCount;
+
+            private int _updateCount;
+            public bool HasConfirmedOverlays { get; private set; }
+            public int OverlayHeadPx { get; private set; }
+            public int OverlayTailPx { get; private set; }
+
+            public ViewportStaticMap(ScrollDirection direction, int primaryLen, int crossLen, int pxScale)
+            {
+                Direction = direction;
+                PrimaryLen = primaryLen;
+                CrossLen = crossLen;
+                PxScale = Math.Max(1, pxScale);
+                BlockSize = 8 * PxScale;
+                GridP = Math.Max(1, (primaryLen + BlockSize - 1) / BlockSize);
+                GridC = Math.Max(1, (crossLen + BlockSize - 1) / BlockSize);
+
+                int total = GridP * GridC;
+                StaticScore = new sbyte[total];
+                LaneHasScrolling = new bool[GridC];
+                LanePatchable = new bool[GridC];
+                ConfirmedRaw = new bool[total];
+                DilatedMask = new bool[total];
+                EffectiveMask = new bool[total];
+                PrimaryOverlayCount = new int[GridP];
+            }
+
+            public bool IsEffectiveOverlay(int bp, int bc)
+            {
+                if (bp < 0 || bp >= GridP || bc < 0 || bc >= GridC) return false;
+                return EffectiveMask[bp * GridC + bc];
+            }
+
+            /// <summary>
+            /// Checks whether pixel span [pStart .. pEnd) along primary axis at cross block bc is completely free of static overlays.
+            /// </summary>
+            public bool IsPrimarySpanClean(int pStart, int pEnd, int bc)
+            {
+                if (bc < 0 || bc >= GridC) return false;
+                int bp0 = Math.Max(0, pStart / BlockSize);
+                int bp1 = Math.Min(GridP - 1, Math.Max(bp0, (pEnd - 1) / BlockSize));
+                for (int bp = bp0; bp <= bp1; bp++)
+                {
+                    if (EffectiveMask[bp * GridC + bc]) return false;
+                }
+                return true;
+            }
+
+            private static unsafe int MaxRgbDiff(byte* a, byte* b)
+            {
+                int db = a[0] - b[0]; if (db < 0) db = -db;
+                int dg = a[1] - b[1]; if (dg < 0) dg = -dg;
+                int dr = a[2] - b[2]; if (dr < 0) dr = -dr;
+                int m = db > dg ? db : dg;
+                return m > dr ? m : dr;
+            }
+
+            /// <summary>
+            /// Updates 2D block static/scrolling evidence from a confirmed scroll pair (refBmp, currBmp) separated by delta > 0.
+            /// Guards counterpart lookups against known sticky head/tail, trailing scrollbars, and already-confirmed static blocks
+            /// AND distinguishes proven moving counterparts (stayCounterpart >= 10 or two-sided agreement) from one-sided echoes.
+            /// </summary>
+            public unsafe void Update(Bitmap refBmp, Bitmap currBmp, int delta, int knownHead, int knownTail)
+            {
+                if (refBmp == null || currBmp == null || delta < 5 || delta >= PrimaryLen) return;
+
+                Rectangle rect = new Rectangle(0, 0, refBmp.Width, refBmp.Height);
+                BitmapData refData = refBmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                BitmapData currData = currBmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+
+                try
+                {
+                    byte* ptrRef = (byte*)refData.Scan0;
+                    byte* ptrCurr = (byte*)currData.Scan0;
+                    int strideRef = refData.Stride;
+                    int strideCurr = currData.Stride;
+                    int bSize = BlockSize;
+                    int sampleStep = Math.Max(1, bSize / 4); // 4x4 grid = 16 samples per 8x8pt block
+                    bool isVert = (Direction == ScrollDirection.Vertical);
+
+                    // Guard counterpart lookups away from sticky headers/footers and trailing borders/scrollbars
+                    // so static chrome never casts phantom echoes into scrolling body regions.
+                    int minCounterpartP = Math.Max(knownHead, 4 * PxScale);
+                    int maxCounterpartP = PrimaryLen - Math.Max(knownTail, 14 * PxScale);
+
+                    // Snapshot prior confirmed mask & high-score blocks so counterpart checks don't depend on loop order
+                    bool[] priorConfirmed = (bool[])ConfirmedRaw.Clone();
+                    sbyte[] priorScores = (sbyte[])StaticScore.Clone();
+
+                    for (int bp = 0; bp < GridP; bp++)
+                    {
+                        int p0 = bp * bSize;
+                        int p1 = Math.Min(PrimaryLen, p0 + bSize);
+                        for (int bc = 0; bc < GridC; bc++)
+                        {
+                            int c0 = bc * bSize;
+                            int c1 = Math.Min(CrossLen, c0 + bSize);
+
+                            int provenStatic = 0;
+                            int softStatic = 0;
+                            int unprovenStatic = 0;
+                            int scrollCount = 0;
+                            int subtleScrollCount = 0;
+
+                            for (int p = p0 + (sampleStep >> 1); p < p1; p += sampleStep)
+                            {
+                                int pBwd = p - delta;
+                                int pFwd = p + delta;
+                                bool canBwd = pBwd >= minCounterpartP;
+                                if (canBwd)
+                                {
+                                    int bwdIdx = (pBwd / bSize) * GridC + bc;
+                                    if (priorConfirmed[bwdIdx] || priorScores[bwdIdx] >= 3)
+                                    {
+                                        canBwd = false;
+                                    }
+                                }
+                                bool canFwd = pFwd < maxCounterpartP;
+                                if (canFwd)
+                                {
+                                    int fwdIdx = (pFwd / bSize) * GridC + bc;
+                                    if (priorConfirmed[fwdIdx] || priorScores[fwdIdx] >= 3)
+                                    {
+                                        canFwd = false;
+                                    }
+                                }
+
+                                if (canBwd || canFwd)
+                                {
+                                    for (int c = c0 + (sampleStep >> 1); c < c1; c += sampleStep)
+                                    {
+                                        int refOff = isVert ? (p * strideRef + (c << 2)) : (c * strideRef + (p << 2));
+                                        int currOff = isVert ? (p * strideCurr + (c << 2)) : (c * strideCurr + (p << 2));
+                                        byte* refPx = ptrRef + refOff;
+                                        byte* currPx = ptrCurr + currOff;
+
+                                        int stay = MaxRgbDiff(refPx, currPx);
+                                        int move = int.MaxValue;
+
+                                        if (canBwd)
+                                        {
+                                            int bwdCurrOff = isVert ? (pBwd * strideCurr + (c << 2)) : (c * strideCurr + (pBwd << 2));
+                                            int dBwd = MaxRgbDiff(refPx, ptrCurr + bwdCurrOff);
+                                            if (dBwd < move) move = dBwd;
+                                        }
+                                        if (canFwd)
+                                        {
+                                            int fwdRefOff = isVert ? (pFwd * strideRef + (c << 2)) : (c * strideRef + (pFwd << 2));
+                                            int dFwd = MaxRgbDiff(currPx, ptrRef + fwdRefOff);
+                                            if (dFwd < move) move = dFwd;
+                                        }
+
+                                        if (stay <= 10 && move >= 18 && move >= stay * 2 + 10)
+                                        {
+                                            // Two-sided agreement OR lazily-verified moving counterpart eliminates single-frame phantom echoes
+                                            bool proven = (canBwd && canFwd);
+                                            if (!proven && canBwd)
+                                            {
+                                                int bwdRefOff = isVert ? (pBwd * strideRef + (c << 2)) : (c * strideRef + (pBwd << 2));
+                                                int bwdCurrOff = isVert ? (pBwd * strideCurr + (c << 2)) : (c * strideCurr + (pBwd << 2));
+                                                if (MaxRgbDiff(ptrRef + bwdRefOff, ptrCurr + bwdCurrOff) >= 10) proven = true;
+                                            }
+                                            if (!proven && canFwd)
+                                            {
+                                                int fwdRefOff = isVert ? (pFwd * strideRef + (c << 2)) : (c * strideRef + (pFwd << 2));
+                                                int fwdCurrOff = isVert ? (pFwd * strideCurr + (c << 2)) : (c * strideCurr + (pFwd << 2));
+                                                if (MaxRgbDiff(ptrRef + fwdRefOff, ptrCurr + fwdCurrOff) >= 10) proven = true;
+                                            }
+                                            if (proven) provenStatic++;
+                                            else unprovenStatic++;
+                                        }
+                                        else if (stay <= 22 && move >= 30 && move >= stay * 2 + 12)
+                                        {
+                                            bool proven = (canBwd && canFwd);
+                                            if (!proven && canBwd)
+                                            {
+                                                int bwdRefOff = isVert ? (pBwd * strideRef + (c << 2)) : (c * strideRef + (pBwd << 2));
+                                                int bwdCurrOff = isVert ? (pBwd * strideCurr + (c << 2)) : (c * strideCurr + (pBwd << 2));
+                                                if (MaxRgbDiff(ptrRef + bwdRefOff, ptrCurr + bwdCurrOff) >= 12) proven = true;
+                                            }
+                                            if (!proven && canFwd)
+                                            {
+                                                int fwdRefOff = isVert ? (pFwd * strideRef + (c << 2)) : (c * strideRef + (pFwd << 2));
+                                                int fwdCurrOff = isVert ? (pFwd * strideCurr + (c << 2)) : (c * strideCurr + (pFwd << 2));
+                                                if (MaxRgbDiff(ptrRef + fwdRefOff, ptrCurr + fwdCurrOff) >= 12) proven = true;
+                                            }
+                                            if (proven) softStatic++;
+                                            else unprovenStatic++;
+                                        }
+                                        else if (move <= 10 && stay >= 16 && stay >= move * 2 + 8)
+                                        {
+                                            scrollCount++;
+                                        }
+                                        else if (move <= 4 && stay >= 7 && stay >= move * 2 + 4)
+                                        {
+                                            subtleScrollCount++;
+                                        }
+                                    }
+                                }
+                            }
+
+                            int idx = bp * GridC + bc;
+                            if (provenStatic >= 6 && scrollCount == 0)
+                            {
+                                // Crystal-clear proven static block (confirms immediately even before large first-frame jump)
+                                StaticScore[idx] = (sbyte)Math.Min(12, StaticScore[idx] + 4);
+                            }
+                            else if (provenStatic >= 3 && scrollCount <= 2)
+                            {
+                                StaticScore[idx] = (sbyte)Math.Min(12, StaticScore[idx] + 3);
+                            }
+                            else if ((provenStatic + softStatic) >= 4 && provenStatic >= 1 && scrollCount <= 2)
+                            {
+                                StaticScore[idx] = (sbyte)Math.Min(12, StaticScore[idx] + 2);
+                            }
+                            else if ((provenStatic + softStatic + unprovenStatic) >= 4 && scrollCount <= 1)
+                            {
+                                // Unproven one-sided evidence requires 4 consistent hits at the same (bp, bc)
+                                StaticScore[idx] = (sbyte)Math.Min(12, StaticScore[idx] + 1);
+                            }
+                            else if (scrollCount >= 3 && provenStatic <= 1)
+                            {
+                                StaticScore[idx] = (sbyte)Math.Max(-3, StaticScore[idx] - 3);
+                                LaneHasScrolling[bc] = true;
+                            }
+                            else if (subtleScrollCount >= 4 && provenStatic == 0 && unprovenStatic == 0)
+                            {
+                                LaneHasScrolling[bc] = true;
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    currBmp.UnlockBits(currData);
+                    refBmp.UnlockBits(refData);
+                }
+
+                _updateCount++;
+                RebuildMasks(knownHead, knownTail);
+            }
+
+            private void RebuildMasks(int knownHead, int knownTail)
+            {
+                int total = GridP * GridC;
+
+                // 1. Prune isolated 1-block coincidences; require score >= 4 (with neighbor >= 2) or >= 6 solo
+                for (int bp = 0; bp < GridP; bp++)
+                {
+                    int rowOff = bp * GridC;
+                    for (int bc = 0; bc < GridC; bc++)
+                    {
+                        int idx = rowOff + bc;
+                        sbyte sc = StaticScore[idx];
+                        if (sc >= 6)
+                        {
+                            ConfirmedRaw[idx] = true;
+                        }
+                        else if (sc >= 4)
+                        {
+                            bool hasNbr = false;
+                            int pLo = Math.Max(0, bp - 1);
+                            int pHi = Math.Min(GridP - 1, bp + 1);
+                            int cLo = Math.Max(0, bc - 1);
+                            int cHi = Math.Min(GridC - 1, bc + 1);
+                            for (int np = pLo; np <= pHi && !hasNbr; np++)
+                            {
+                                int nOff = np * GridC;
+                                for (int nc = cLo; nc <= cHi; nc++)
+                                {
+                                    if (np == bp && nc == bc) continue;
+                                    if (StaticScore[nOff + nc] >= 2)
+                                    {
+                                        hasNbr = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            ConfirmedRaw[idx] = hasNbr;
+                        }
+                        else
+                        {
+                            ConfirmedRaw[idx] = false;
+                        }
+                    }
+                }
+
+                // 2. Interior hole-fill (up to 4-block interior span) so white-on-white bordered circular buttons
+                //    (e.g. a white circular "↓" scroll-to-bottom button) become one solid mask without leaking outward.
+                bool[] closed = (bool[])ConfirmedRaw.Clone();
+                for (int bp = 0; bp < GridP; bp++)
+                {
+                    int rowOff = bp * GridC;
+                    for (int bc = 0; bc < GridC; bc++)
+                    {
+                        int idx = rowOff + bc;
+                        if (closed[idx]) continue;
+                        bool hasL = false, hasR = false, hasU = false, hasD = false;
+                        const int maxGap = 4;
+                        for (int d = 1; d <= maxGap; d++)
+                        {
+                            if (!hasL && bc - d >= 0 && ConfirmedRaw[rowOff + bc - d]) hasL = true;
+                            if (!hasR && bc + d < GridC && ConfirmedRaw[rowOff + bc + d]) hasR = true;
+                            if (!hasU && bp - d >= 0 && ConfirmedRaw[(bp - d) * GridC + bc]) hasU = true;
+                            if (!hasD && bp + d < GridP && ConfirmedRaw[(bp + d) * GridC + bc]) hasD = true;
+                        }
+                        if (hasL && hasR && hasU && hasD)
+                        {
+                            closed[idx] = true;
+                        }
+                    }
+                }
+
+                // 3. 1-block dilation to cleanly include soft drop shadows and anti-aliased borders around floating buttons
+                Array.Clear(DilatedMask, 0, total);
+                for (int bp = 0; bp < GridP; bp++)
+                {
+                    int rowOff = bp * GridC;
+                    for (int bc = 0; bc < GridC; bc++)
+                    {
+                        if (!closed[rowOff + bc]) continue;
+                        int pLo = Math.Max(0, bp - 1);
+                        int pHi = Math.Min(GridP - 1, bp + 1);
+                        int cLo = Math.Max(0, bc - 1);
+                        int cHi = Math.Min(GridC - 1, bc + 1);
+                        for (int np = pLo; np <= pHi; np++)
+                        {
+                            int nOff = np * GridC;
+                            for (int nc = cLo; nc <= cHi; nc++)
+                            {
+                                DilatedMask[nOff + nc] = true;
+                            }
+                        }
+                    }
+                }
+
+                // 4. Determine which cross-axis lanes are patchable:
+                //    - Any lane with observed scrolling content (LaneHasScrolling), OR
+                //    - Any clean/white margin band containing at most 1-2 compact floating buttons (<= 30% body density, <= 2 clusters),
+                //      while preserving contiguous static sidebars/toolbars (e.g. Slack/Notion channel lists with >= 3 items or > 30% density).
+                int leadIgnoreCols = (4 * PxScale) / BlockSize;
+                int trailIgnoreCols = Math.Max(1, (14 * PxScale + BlockSize - 1) / BlockSize);
+                int cStart = Math.Min(GridC, Math.Max(0, leadIgnoreCols));
+                int cEnd = Math.Max(cStart, GridC - trailIgnoreCols);
+
+                int bodyBpStart = Math.Min(GridP, Math.Max(0, (knownHead + BlockSize - 1) / BlockSize));
+                int bodyBpEnd = Math.Max(bodyBpStart, GridP - Math.Max(0, (knownTail + BlockSize - 1) / BlockSize));
+                int bodyBlocks = Math.Max(1, bodyBpEnd - bodyBpStart);
+
+                Array.Clear(LanePatchable, 0, GridC);
+
+                int colIdx = cStart;
+                while (colIdx < cEnd)
+                {
+                    if (LaneHasScrolling[colIdx])
+                    {
+                        LanePatchable[colIdx] = true;
+                        colIdx++;
+                        continue;
+                    }
+
+                    // Group contiguous non-scrolling columns into a single band so an entire static sidebar
+                    // (including its quieter trailing margin columns) is preserved as one unit.
+                    int bandStart = colIdx;
+                    while (colIdx < cEnd && !LaneHasScrolling[colIdx])
+                    {
+                        colIdx++;
+                    }
+                    int bandEnd = colIdx;
+
+                    bool isStaticSidebarBand = false;
+                    bool[] colHasCompactWidget = new bool[bandEnd - bandStart];
+
+                    for (int col = bandStart; col < bandEnd; col++)
+                    {
+                        int bodyClosed = 0;
+                        int runCount = 0;
+                        bool inRun = false;
+                        for (int bp = bodyBpStart; bp < bodyBpEnd; bp++)
+                        {
+                            if (closed[bp * GridC + col])
+                            {
+                                bodyClosed++;
+                                if (!inRun)
+                                {
+                                    runCount++;
+                                    inRun = true;
+                                }
+                            }
+                            else
+                            {
+                                inRun = false;
+                            }
+                        }
+
+                        if (runCount >= 3 || bodyClosed * 100 > bodyBlocks * 30)
+                        {
+                            isStaticSidebarBand = true;
+                            break;
+                        }
+                        if (bodyClosed > 0)
+                        {
+                            colHasCompactWidget[col - bandStart] = true;
+                        }
+                    }
+
+                    if (!isStaticSidebarBand && _updateCount >= 2)
+                    {
+                        for (int col = bandStart; col < bandEnd; col++)
+                        {
+                            if (colHasCompactWidget[col - bandStart])
+                            {
+                                LanePatchable[col] = true;
+                            }
+                        }
+                    }
+                }
+
+                // 5. Build EffectiveMask & compute safe head/tail boundaries
+                bool anyEffective = false;
+                int headPx = 0;
+                int tailPx = 0;
+                int maxHeadBlocks = (GridP * 28) / 100;
+                int minTailBlock = (GridP * 70) / 100;
+
+                for (int bp = 0; bp < GridP; bp++)
+                {
+                    int cnt = 0;
+                    int rowOff = bp * GridC;
+                    for (int bc = 0; bc < GridC; bc++)
+                    {
+                        bool eff = DilatedMask[rowOff + bc] && LanePatchable[bc];
+                        EffectiveMask[rowOff + bc] = eff;
+                        if (eff)
+                        {
+                            cnt++;
+                            anyEffective = true;
+                        }
+                    }
+                    PrimaryOverlayCount[bp] = cnt;
+                    if (cnt > 0)
+                    {
+                        if (bp < maxHeadBlocks)
+                        {
+                            headPx = Math.Max(headPx, Math.Min(PrimaryLen, (bp + 1) * BlockSize));
+                        }
+                        else if (bp >= minTailBlock)
+                        {
+                            tailPx = Math.Max(tailPx, PrimaryLen - bp * BlockSize);
+                        }
+                    }
+                }
+
+                HasConfirmedOverlays = anyEffective;
+                OverlayHeadPx = headPx;
+                OverlayTailPx = tailPx;
+            }
         }
 
         private sealed class NormalizedFrame
@@ -157,11 +645,24 @@ namespace SpanShot
             _globalOffset = 0;
             _totalCanvasLength = 0;
             _frameCount = 0;
+            _pxScale = 1;
             _runningStickyHead = 0;
             _runningStickyTail = 0;
             _runningCrossMask = null;
             _consecutiveLowConfidence = 0;
+            _staticMap = null;
+            DisposeStaticAnchor();
             ClearLastUnmatched();
+        }
+
+        private void DisposeStaticAnchor()
+        {
+            if (_staticAnchorBitmap != null)
+            {
+                _staticAnchorBitmap.Dispose();
+                _staticAnchorBitmap = null;
+            }
+            _staticAnchorGlobalOffset = 0;
         }
 
         private void DisposePreviewCanvas()
@@ -192,7 +693,9 @@ namespace SpanShot
             if (_undoStack.Count == 0) return false;
             ClearLastUnmatched();
 
-            HistorySnapshot snap = _undoStack.Pop();
+            int topIdx = _undoStack.Count - 1;
+            HistorySnapshot snap = _undoStack[topIdx];
+            _undoStack.RemoveAt(topIdx);
 
             while (_strips.Count > snap.StripCountBefore)
             {
@@ -216,9 +719,19 @@ namespace SpanShot
             _totalCanvasLength = snap.TotalCanvasLengthBefore;
             _frameCount = snap.FrameCountBefore;
 
+            if (_staticAnchorGlobalOffset > snap.GlobalOffsetBefore)
+            {
+                DisposeStaticAnchor();
+                if (snap.PrevBitmapClone != null)
+                {
+                    _staticAnchorBitmap = CloneBitmapFast(snap.PrevBitmapClone);
+                }
+                _staticAnchorGlobalOffset = snap.GlobalOffsetBefore;
+            }
+
             if (_prevBitmap != null) _prevBitmap.Dispose();
             _prevBitmap = snap.PrevBitmapClone;
-            _prevFrame = snap.PrevFrameRef ?? ExtractNormalizedFrame(_prevBitmap, _direction);
+            _prevFrame = snap.PrevFrameRef ?? ExtractNormalizedFrame(_prevBitmap, _direction, _pxScale);
             _previewDirty = true;
 
             return true;
@@ -226,18 +739,20 @@ namespace SpanShot
 
         private void ClearUndoStack()
         {
-            while (_undoStack.Count > 0)
+            for (int i = 0; i < _undoStack.Count; i++)
             {
-                HistorySnapshot s = _undoStack.Pop();
-                if (s.PrevBitmapClone != null) s.PrevBitmapClone.Dispose();
+                if (_undoStack[i].PrevBitmapClone != null) _undoStack[i].PrevBitmapClone.Dispose();
             }
+            _undoStack.Clear();
         }
 
-        public StitchResult PushFrame(Bitmap frame)
+        public StitchResult PushFrame(Bitmap frame, double dpiScale = 1.0)
         {
             if (frame == null) throw new ArgumentNullException("frame");
 
-            NormalizedFrame norm = ExtractNormalizedFrame(frame, _direction);
+            double effectiveDpi = dpiScale > 0.0 ? dpiScale : (frame.HorizontalResolution / 96.0);
+            int pxScale = Math.Max(1, (int)Math.Round(effectiveDpi));
+            NormalizedFrame norm = ExtractNormalizedFrame(frame, _direction, _prevFrame == null ? pxScale : _pxScale);
 
             if (_prevFrame == null)
             {
@@ -245,16 +760,22 @@ namespace SpanShot
                 _prevBitmap = CloneBitmapFast(frame);
                 _primaryFrameDimension = norm.PrimaryLen;
                 _crossDimension = norm.CrossLen;
+                _pxScale = pxScale;
                 _globalOffset = 0;
                 _totalCanvasLength = norm.PrimaryLen;
                 _frameCount = 1;
+                _staticMap = new ViewportStaticMap(_direction, norm.PrimaryLen, norm.CrossLen, _pxScale);
+                DisposeStaticAnchor();
+                _staticAnchorBitmap = CloneBitmapFast(frame);
+                _staticAnchorGlobalOffset = 0;
 
                 CanvasStrip firstStrip = new CanvasStrip
                 {
                     GlobalStart = 0,
                     Length = norm.PrimaryLen,
                     Bitmap = CloneBitmapFast(frame),
-                    SrcOffset = 0
+                    SrcOffset = 0,
+                    FrameGlobalOffset = 0
                 };
                 _strips.Add(firstStrip);
                 UpdateIncrementalPreviewStrip(firstStrip);
@@ -309,43 +830,62 @@ namespace SpanShot
 
             // 3. Strict Sticky Header / Frozen Left Column (up to 68% of frame!) & Sticky Footer detection
             int maxHead = (norm.PrimaryLen * 68) / 100;
-            int maxTail = (norm.PrimaryLen * 28) / 100;
+            int maxTail = (norm.PrimaryLen * 32) / 100;
 
-            int detectedHead = DetectStickyHeadStrict(_prevFrame, norm, maxHead, initialCrossMask);
-            int detectedTail = DetectStickyTailStrict(_prevFrame, norm, maxTail, initialCrossMask);
+            int detectedHead = DetectStickyHeadStrict(_prevFrame, norm, maxHead, initialCrossMask, _pxScale);
+            int detectedTail = DetectStickyTailStrict(_prevFrame, norm, maxTail, initialCrossMask, _pxScale);
+
+            int prevOvHead = _staticMap != null ? _staticMap.OverlayHeadPx : 0;
+            int prevOvTail = _staticMap != null ? _staticMap.OverlayTailPx : 0;
 
             int candidateStickyHead = _runningStickyHead;
-            if (candidateStickyHead == 0 && detectedHead >= 16)
+            int minHeadPx = 16 * _pxScale;
+            if (candidateStickyHead == 0 && detectedHead >= minHeadPx)
             {
                 candidateStickyHead = detectedHead;
             }
-            else if (candidateStickyHead > 0 && detectedHead >= 16)
+            else if (candidateStickyHead > 0 && detectedHead >= minHeadPx)
             {
                 if (detectedHead < candidateStickyHead)
                 {
-                    candidateStickyHead = detectedHead;
+                    // Prevent a single blank frame from permanently collapsing a corroborated sticky header
+                    if (prevOvHead < candidateStickyHead - (12 * _pxScale))
+                    {
+                        candidateStickyHead = detectedHead;
+                    }
                 }
-                else if (_frameCount <= 2 && detectedHead > candidateStickyHead)
+                else if ((_frameCount <= 2 || prevOvHead >= detectedHead - (12 * _pxScale)) && detectedHead > candidateStickyHead)
                 {
                     candidateStickyHead = detectedHead;
                 }
             }
 
             int candidateStickyTail = _runningStickyTail;
-            if (detectedTail >= 8)
+            int minTailPx = 8 * _pxScale;
+            if (detectedTail >= minTailPx)
             {
-                if (candidateStickyTail == 0 || detectedTail < candidateStickyTail || Math.Abs(detectedTail - candidateStickyTail) <= 30)
+                if (candidateStickyTail == 0 || detectedTail < candidateStickyTail || Math.Abs(detectedTail - candidateStickyTail) <= 30 * _pxScale)
                 {
                     candidateStickyTail = candidateStickyTail == 0 ? detectedTail : Math.Min(candidateStickyTail, detectedTail);
                 }
-                else if (_frameCount <= 2 && detectedTail > candidateStickyTail)
+                else if ((_frameCount <= 2 || prevOvTail >= detectedTail - (12 * _pxScale)) && detectedTail > candidateStickyTail)
                 {
                     candidateStickyTail = detectedTail;
                 }
             }
 
-            int activeStart = Math.Min(maxHead, Math.Max(4, candidateStickyHead + (candidateStickyHead > 0 ? 4 : 0)));
-            int activeEnd = norm.PrimaryLen - Math.Min(maxTail, Math.Max(4, candidateStickyTail + (candidateStickyTail > 0 ? 4 : 0)));
+            int activeStart = Math.Min(maxHead, Math.Max(4 * _pxScale, candidateStickyHead + (candidateStickyHead > 0 ? 4 * _pxScale : 0)));
+            int activeEnd = norm.PrimaryLen - Math.Min(maxTail, Math.Max(4 * _pxScale, candidateStickyTail + (candidateStickyTail > 0 ? 4 * _pxScale : 0)));
+            // Exclude confirmed floating top/bottom overlays from matching window only when ample clean body remains
+            int ovCapHead = (norm.PrimaryLen * 24) / 100;
+            int ovCapTail = (norm.PrimaryLen * 28) / 100;
+            int ovAwareStart = Math.Max(activeStart, Math.Min(ovCapHead, prevOvHead));
+            int ovAwareEnd = Math.Min(activeEnd, norm.PrimaryLen - Math.Min(ovCapTail, prevOvTail));
+            if (ovAwareEnd - ovAwareStart >= Math.Max(120, (norm.PrimaryLen * 45) / 100))
+            {
+                activeStart = ovAwareStart;
+                activeEnd = ovAwareEnd;
+            }
             int activeLen = activeEnd - activeStart;
 
             if (activeLen < 40)
@@ -417,8 +957,9 @@ namespace SpanShot
 
                     if (bridgeMatched && bridgeDelta >= minDelta && bridgeScore >= 0.78)
                     {
-                        int safeRight = _prevFrame.PrimaryLen - (_prevFrame.PrimaryLen >= 200 ? 24 : 6);
-                        int bridgeCut = Math.Min(activeEnd, safeRight);
+                        int safeRight = _prevFrame.PrimaryLen - (_prevFrame.PrimaryLen >= 200 * _pxScale ? 24 * _pxScale : 6 * _pxScale);
+                        int ovTailLim = _prevFrame.PrimaryLen - (_staticMap != null ? _staticMap.OverlayTailPx : 0);
+                        int bridgeCut = Math.Min(Math.Min(activeEnd, safeRight), ovTailLim > activeStart + 20 ? ovTailLim : safeRight);
                         int bridgeConfirmedEnd = _globalOffset + bridgeCut;
                         int bridgeCopyLen = _lastUnmatchedFrame.PrimaryLen - activeStart;
                         if (bridgeConfirmedEnd + bridgeCopyLen > MAX_CANVAS_LENGTH)
@@ -429,18 +970,24 @@ namespace SpanShot
                         if (bridgeCopyLen > 0)
                         {
                             TrimStripsBeyond(bridgeConfirmedEnd);
+                            int bridgeGlobalOffset = bridgeConfirmedEnd - activeStart;
                             CanvasStrip bridgeStrip = new CanvasStrip
                             {
                                 GlobalStart = bridgeConfirmedEnd,
                                 Length = bridgeCopyLen,
-                                Bitmap = CropStripBitmap(_lastUnmatchedBitmap, _direction, activeStart, bridgeCopyLen),
-                                SrcOffset = 0
+                                Bitmap = CloneBitmapFast(_lastUnmatchedBitmap),
+                                SrcOffset = activeStart,
+                                FrameGlobalOffset = bridgeGlobalOffset
                             };
                             _strips.Add(bridgeStrip);
-                            _globalOffset = bridgeConfirmedEnd - activeStart;
+                            _globalOffset = bridgeGlobalOffset;
                             _totalCanvasLength = bridgeConfirmedEnd + bridgeCopyLen;
                             _frameCount++;
+                            DisposeStaticAnchor();
+                            _staticAnchorBitmap = CloneBitmapFast(_lastUnmatchedBitmap);
+                            _staticAnchorGlobalOffset = bridgeGlobalOffset;
                             UpdateIncrementalPreviewStrip(bridgeStrip);
+                            CompactFinalizedStrips(bridgeGlobalOffset);
                         }
 
                         _prevBitmap.Dispose();
@@ -478,6 +1025,34 @@ namespace SpanShot
                 }
             }
 
+            int oldGlobalOffset = _globalOffset;
+            int newGlobalOffset = oldGlobalOffset + bestDelta;
+
+            // 4b. Update 2D viewport static-overlay map BEFORE seam selection & compositing!
+            // Updating against both prevBitmap (immediate detection on large steps) and _staticAnchorBitmap
+            // (multi-frame detection across 30fps micro-steps) catches bottom "scroll to bottom" buttons,
+            // top floating pills, mid-screen FABs, translucent frosted headers, and padded sticky footers cleanly.
+            if (_staticMap != null)
+            {
+                int mapKnownHead = Math.Max(activeStart, candidateStickyHead);
+                int mapKnownTail = Math.Max(norm.PrimaryLen - activeEnd, candidateStickyTail);
+                _staticMap.Update(_prevBitmap, frame, bestDelta, mapKnownHead, mapKnownTail);
+                if (_staticAnchorBitmap != null)
+                {
+                    int anchorDelta = newGlobalOffset - _staticAnchorGlobalOffset;
+                    if (anchorDelta > bestDelta && anchorDelta >= 24 * _pxScale && anchorDelta < (norm.PrimaryLen * 75) / 100)
+                    {
+                        _staticMap.Update(_staticAnchorBitmap, frame, anchorDelta, mapKnownHead, mapKnownTail);
+                    }
+                    if (anchorDelta >= Math.Max(140 * _pxScale, norm.PrimaryLen / 3))
+                    {
+                        DisposeStaticAnchor();
+                        _staticAnchorBitmap = CloneBitmapFast(frame);
+                        _staticAnchorGlobalOffset = newGlobalOffset;
+                    }
+                }
+            }
+
             _consecutiveLowConfidence = 0;
             ClearLastUnmatched();
             _runningStickyHead = candidateStickyHead;
@@ -491,11 +1066,33 @@ namespace SpanShot
                 }
             }
 
-            // 5. Minimum-Energy Seam Selection (FindCleanSeamSlice)
-            int cleanCutInPrev = FindCleanSeamSlice(_prevFrame, norm, activeStart, activeEnd, bestDelta, activeCrossMask);
+            // Compute overlay-safe seam range so 1D seam cuts stay strictly above bottom floating buttons
+            // and strictly below top floating bars/headers whenever overlap permits.
+            int seamActiveStart = activeStart;
+            int seamActiveEnd = activeEnd;
+            if (_staticMap != null && _staticMap.HasConfirmedOverlays)
+            {
+                int safeTop = Math.Max(activeStart, _staticMap.OverlayHeadPx);
+                int safeBot = Math.Min(activeEnd, norm.PrimaryLen - _staticMap.OverlayTailPx);
+                if (safeBot > safeTop + bestDelta + 8)
+                {
+                    seamActiveStart = safeTop;
+                    seamActiveEnd = safeBot;
+                }
+                else if (safeBot > activeStart + bestDelta + 8)
+                {
+                    seamActiveEnd = safeBot;
+                }
+                else if (activeEnd > safeTop + bestDelta + 8)
+                {
+                    seamActiveStart = safeTop;
+                }
+            }
 
-            int confirmedEnd = _globalOffset + cleanCutInPrev;
-            int newGlobalOffset = _globalOffset + bestDelta;
+            // 5. Minimum-Energy, Overlay-Aware Seam Selection (FindCleanSeamSlice)
+            int cleanCutInPrev = FindCleanSeamSlice(_prevFrame, norm, seamActiveStart, seamActiveEnd, bestDelta, activeCrossMask, _pxScale, _staticMap);
+
+            int confirmedEnd = oldGlobalOffset + cleanCutInPrev;
             int srcStartInCurr = confirmedEnd - newGlobalOffset;
 
             if (srcStartInCurr < 0) srcStartInCurr = 0;
@@ -506,16 +1103,22 @@ namespace SpanShot
                 copyLen = Math.Max(0, MAX_CANVAS_LENGTH - confirmedEnd);
             }
 
+            Bitmap prevBmpForPatch = _prevBitmap;
             bool movedPrevToUndo = false;
             if (copyLen > 0)
             {
-                if (_undoStack.Count < 15 && _strips.Count > 0)
+                if (_strips.Count > 0)
                 {
-                    _undoStack.Push(new HistorySnapshot
+                    if (_undoStack.Count >= 15)
+                    {
+                        if (_undoStack[0].PrevBitmapClone != null) _undoStack[0].PrevBitmapClone.Dispose();
+                        _undoStack.RemoveAt(0);
+                    }
+                    _undoStack.Add(new HistorySnapshot
                     {
                         StripCountBefore = _strips.Count,
                         LastStripLengthBefore = _strips[_strips.Count - 1].Length,
-                        GlobalOffsetBefore = _globalOffset,
+                        GlobalOffsetBefore = oldGlobalOffset,
                         TotalCanvasLengthBefore = _totalCanvasLength,
                         FrameCountBefore = _frameCount,
                         PrevBitmapClone = _prevBitmap,
@@ -530,15 +1133,23 @@ namespace SpanShot
                 {
                     GlobalStart = confirmedEnd,
                     Length = copyLen,
-                    Bitmap = CropStripBitmap(frame, _direction, srcStartInCurr, copyLen),
-                    SrcOffset = 0
+                    Bitmap = CloneBitmapFast(frame),
+                    SrcOffset = srcStartInCurr,
+                    FrameGlobalOffset = newGlobalOffset
                 };
                 _strips.Add(newStrip);
 
                 _globalOffset = newGlobalOffset;
                 _totalCanvasLength = confirmedEnd + copyLen;
                 _frameCount++;
-                UpdateIncrementalPreviewStrip(newStrip);
+
+                // 6. Bidirectional 2D Clean-Frame Patching:
+                //    Erases mid-screen floating buttons, delayed-appear "back to top" buttons, and any overlay
+                //    blocks left on earlier strips by back-patching with clean unoccluded pixels from overlapping frames.
+                PatchStaticOverlays(prevBmpForPatch, oldGlobalOffset, frame, newGlobalOffset);
+
+                UpdateIncrementalPreviewStrip(_strips[_strips.Count - 1]);
+                CompactFinalizedStrips(newGlobalOffset);
             }
 
             if (!movedPrevToUndo && _prevBitmap != null)
@@ -558,6 +1169,358 @@ namespace SpanShot
                 DetectedStickyHead = activeStart,
                 DetectedStickyTail = norm.PrimaryLen - activeEnd
             };
+        }
+
+        private static unsafe void CopyRectPixelsLocked(
+            byte* srcScan0, int srcStride, int srcX, int srcY,
+            byte* dstScan0, int dstStride, int dstX, int dstY,
+            int width, int height)
+        {
+            if (width <= 0 || height <= 0) return;
+            for (int row = 0; row < height; row++)
+            {
+                uint* s = (uint*)(srcScan0 + (srcY + row) * srcStride) + srcX;
+                uint* d = (uint*)(dstScan0 + (dstY + row) * dstStride) + dstX;
+                for (int col = 0; col < width; col++)
+                {
+                    d[col] = s[col];
+                }
+            }
+        }
+
+        /// <summary>
+        /// Replaces occluded 2D static-overlay blocks on overlapping strips with real unoccluded pixels
+        /// from the clean counterpart frame (both backward into earlier strips and forward into the new strip).
+        /// Uses direct LockBits pixel copying to avoid any GDI+ color-space or premultiplication drift.
+        /// </summary>
+        private unsafe void PatchStaticOverlays(
+            Bitmap prevBitmap, int prevGlobalOffset,
+            Bitmap currBitmap, int currGlobalOffset)
+        {
+            if (_staticMap == null || !_staticMap.HasConfirmedOverlays || _strips.Count == 0) return;
+
+            ViewportStaticMap sMap = _staticMap;
+            int bSize = sMap.BlockSize;
+            int primaryLen = _primaryFrameDimension;
+            int crossLen = _crossDimension;
+            int lastStripIdx = _strips.Count - 1;
+            bool isVert = (_direction == ScrollDirection.Vertical);
+
+            // 1. Backward patch: current frame's unoccluded regions clean earlier overlapping strips
+            //    (erases bottom floating buttons from earlier frames / delayed detections / mid-screen FABs)
+            int currEndGlobal = currGlobalOffset + primaryLen;
+            BitmapData currLock = null;
+            try
+            {
+                int idx = lastStripIdx - 1;
+                int checkedStrips = 0;
+                while (idx >= 0 && checkedStrips < 24)
+                {
+                    CanvasStrip strip = _strips[idx];
+                    int stripEnd = strip.GlobalStart + strip.Length;
+                    if (stripEnd <= currGlobalOffset) break; // Older strips do not overlap curr
+                    checkedStrips++;
+
+                    int ovStart = Math.Max(strip.GlobalStart, currGlobalOffset);
+                    int ovEnd = Math.Min(stripEnd, currEndGlobal);
+                    if (ovStart < ovEnd && strip.Bitmap != null)
+                    {
+                        int sLocalP0 = ovStart - strip.FrameGlobalOffset;
+                        int sLocalP1 = ovEnd - strip.FrameGlobalOffset;
+                        int bpStart = Math.Max(0, sLocalP0 / bSize);
+                        int bpEnd = Math.Min(sMap.GridP - 1, Math.Max(bpStart, (sLocalP1 - 1) / bSize));
+
+                        BitmapData stripLock = null;
+                        bool stripPatched = false;
+                        int stripBmpPrimary = isVert ? strip.Bitmap.Height : strip.Bitmap.Width;
+
+                        try
+                        {
+                            for (int bpS = bpStart; bpS <= bpEnd; bpS++)
+                            {
+                                if (sMap.PrimaryOverlayCount[bpS] == 0) continue;
+                                int gP0 = Math.Max(ovStart, strip.FrameGlobalOffset + bpS * bSize);
+                                int gP1 = Math.Min(ovEnd, strip.FrameGlobalOffset + (bpS + 1) * bSize);
+                                int patchP = gP1 - gP0;
+                                if (patchP <= 0) continue;
+                                // Keep the leading header/top pill intact once at the very top of Strip 0
+                                if (idx == 0 && gP0 < sMap.OverlayHeadPx) continue;
+
+                                int currP0 = gP0 - currGlobalOffset;
+                                int currP1 = gP1 - currGlobalOffset;
+                                if (currP0 < 0 || currP1 > primaryLen) continue;
+
+                                int dstP = strip.SrcOffset + (gP0 - strip.GlobalStart);
+                                if (dstP < 0 || dstP + patchP > stripBmpPrimary) continue;
+
+                                for (int bc = 0; bc < sMap.GridC; bc++)
+                                {
+                                    if (!sMap.IsEffectiveOverlay(bpS, bc) ||
+                                        !sMap.IsPrimarySpanClean(currP0, currP1, bc))
+                                    {
+                                        continue;
+                                    }
+
+                                    int c0 = bc * bSize;
+                                    int c1 = Math.Min(crossLen, c0 + bSize);
+                                    int patchC = c1 - c0;
+                                    if (patchC <= 0) continue;
+
+                                    if (currLock == null)
+                                    {
+                                        currLock = currBitmap.LockBits(
+                                            new Rectangle(0, 0, currBitmap.Width, currBitmap.Height),
+                                            ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                                    }
+                                    if (stripLock == null)
+                                    {
+                                        stripLock = strip.Bitmap.LockBits(
+                                            new Rectangle(0, 0, strip.Bitmap.Width, strip.Bitmap.Height),
+                                            ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+                                    }
+
+                                    if (isVert)
+                                    {
+                                        CopyRectPixelsLocked(
+                                            (byte*)currLock.Scan0, currLock.Stride, c0, currP0,
+                                            (byte*)stripLock.Scan0, stripLock.Stride, c0, dstP,
+                                            patchC, patchP);
+                                    }
+                                    else
+                                    {
+                                        CopyRectPixelsLocked(
+                                            (byte*)currLock.Scan0, currLock.Stride, currP0, c0,
+                                            (byte*)stripLock.Scan0, stripLock.Stride, dstP, c0,
+                                            patchP, patchC);
+                                    }
+                                    stripPatched = true;
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            if (stripLock != null)
+                            {
+                                strip.Bitmap.UnlockBits(stripLock);
+                            }
+                        }
+
+                        if (stripPatched)
+                        {
+                            UpdateIncrementalPreviewStrip(strip);
+                        }
+                    }
+
+                    idx--;
+                }
+            }
+            finally
+            {
+                if (currLock != null)
+                {
+                    currBitmap.UnlockBits(currLock);
+                }
+            }
+
+            // 2. Forward patch: previous unoccluded frames clean top/mid overlays on the newly appended strip
+            //    (checks prevBitmap first, then walks back up to 8 earlier uncompacted overlapping strips for small deceleration steps)
+            CanvasStrip newStrip = _strips[lastStripIdx];
+            int newStart = newStrip.GlobalStart;
+            int newEnd = newStrip.GlobalStart + newStrip.Length;
+            if (newStart < newEnd && newStrip.Bitmap != null)
+            {
+                int cLocalP0 = newStart - currGlobalOffset;
+                int cLocalP1 = newEnd - currGlobalOffset;
+                int bpStart = Math.Max(0, cLocalP0 / bSize);
+                int bpEnd = Math.Min(sMap.GridP - 1, Math.Max(bpStart, (cLocalP1 - 1) / bSize));
+                int newBmpPrimary = isVert ? newStrip.Bitmap.Height : newStrip.Bitmap.Width;
+
+                BitmapData newLock = null;
+                List<Bitmap> lockedSrcBmps = null;
+                List<BitmapData> lockedSrcDatas = null;
+
+                try
+                {
+                    for (int bpC = bpStart; bpC <= bpEnd; bpC++)
+                    {
+                        if (sMap.PrimaryOverlayCount[bpC] == 0) continue;
+                        int gP0 = Math.Max(newStart, currGlobalOffset + bpC * bSize);
+                        int gP1 = Math.Min(newEnd, currGlobalOffset + (bpC + 1) * bSize);
+                        int patchP = gP1 - gP0;
+                        if (patchP <= 0) continue;
+
+                        int dstP = newStrip.SrcOffset + (gP0 - newStrip.GlobalStart);
+                        if (dstP < 0 || dstP + patchP > newBmpPrimary) continue;
+
+                        for (int bc = 0; bc < sMap.GridC; bc++)
+                        {
+                            if (!sMap.IsEffectiveOverlay(bpC, bc)) continue;
+
+                            // Find the most recent prior frame that observed [gP0..gP1) cleanly without overlay occlusion
+                            Bitmap cleanSrcBmp = null;
+                            int cleanSrcP0 = 0;
+
+                            int prevP0 = gP0 - prevGlobalOffset;
+                            int prevP1 = gP1 - prevGlobalOffset;
+                            if (prevBitmap != null && prevP0 >= 0 && prevP1 <= primaryLen &&
+                                sMap.IsPrimarySpanClean(prevP0, prevP1, bc))
+                            {
+                                cleanSrcBmp = prevBitmap;
+                                cleanSrcP0 = prevP0;
+                            }
+                            else
+                            {
+                                int sIdx = lastStripIdx - 1;
+                                int stepsBack = 0;
+                                while (sIdx >= 0 && stepsBack < 8)
+                                {
+                                    CanvasStrip st = _strips[sIdx];
+                                    if (st.Bitmap != null)
+                                    {
+                                        int stBmpPrimary = isVert ? st.Bitmap.Height : st.Bitmap.Width;
+                                        if (stBmpPrimary == primaryLen)
+                                        {
+                                            int p0 = gP0 - st.FrameGlobalOffset;
+                                            int p1 = gP1 - st.FrameGlobalOffset;
+                                            if (p0 >= 0 && p1 <= primaryLen && sMap.IsPrimarySpanClean(p0, p1, bc))
+                                            {
+                                                cleanSrcBmp = st.Bitmap;
+                                                cleanSrcP0 = p0;
+                                                break;
+                                            }
+                                            if (st.FrameGlobalOffset + primaryLen <= gP0) break;
+                                        }
+                                    }
+                                    sIdx--;
+                                    stepsBack++;
+                                }
+                            }
+
+                            if (cleanSrcBmp == null) continue;
+
+                            int c0 = bc * bSize;
+                            int c1 = Math.Min(crossLen, c0 + bSize);
+                            int patchC = c1 - c0;
+                            if (patchC <= 0) continue;
+
+                            if (newLock == null)
+                            {
+                                newLock = newStrip.Bitmap.LockBits(
+                                    new Rectangle(0, 0, newStrip.Bitmap.Width, newStrip.Bitmap.Height),
+                                    ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+                            }
+
+                            BitmapData srcLock = null;
+                            if (lockedSrcBmps != null)
+                            {
+                                for (int li = 0; li < lockedSrcBmps.Count; li++)
+                                {
+                                    if (ReferenceEquals(lockedSrcBmps[li], cleanSrcBmp))
+                                    {
+                                        srcLock = lockedSrcDatas[li];
+                                        break;
+                                    }
+                                }
+                            }
+                            if (srcLock == null)
+                            {
+                                srcLock = cleanSrcBmp.LockBits(
+                                    new Rectangle(0, 0, cleanSrcBmp.Width, cleanSrcBmp.Height),
+                                    ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                                if (lockedSrcBmps == null)
+                                {
+                                    lockedSrcBmps = new List<Bitmap>(4);
+                                    lockedSrcDatas = new List<BitmapData>(4);
+                                }
+                                lockedSrcBmps.Add(cleanSrcBmp);
+                                lockedSrcDatas.Add(srcLock);
+                            }
+
+                            if (isVert)
+                            {
+                                CopyRectPixelsLocked(
+                                    (byte*)srcLock.Scan0, srcLock.Stride, c0, cleanSrcP0,
+                                    (byte*)newLock.Scan0, newLock.Stride, c0, dstP,
+                                    patchC, patchP);
+                            }
+                            else
+                            {
+                                CopyRectPixelsLocked(
+                                    (byte*)srcLock.Scan0, srcLock.Stride, cleanSrcP0, c0,
+                                    (byte*)newLock.Scan0, newLock.Stride, dstP, c0,
+                                    patchP, patchC);
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    if (lockedSrcBmps != null)
+                    {
+                        for (int li = 0; li < lockedSrcBmps.Count; li++)
+                        {
+                            lockedSrcBmps[li].UnlockBits(lockedSrcDatas[li]);
+                        }
+                    }
+                    if (newLock != null)
+                    {
+                        newStrip.Bitmap.UnlockBits(newLock);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Crops finalized strips that have scrolled completely past the current viewport down to only
+        /// their visible slice so long high-DPI captures use ~10x less RAM while preserving 2D back-patching &amp; undo.
+        /// </summary>
+        private void CompactFinalizedStrips(int currentGlobalOffset)
+        {
+            if (_strips.Count < 4) return;
+            int idx = _strips.Count - 3;
+            int inspected = 0;
+            bool isVert = (_direction == ScrollDirection.Vertical);
+
+            while (idx >= 0 && inspected < 8)
+            {
+                inspected++;
+                CanvasStrip strip = _strips[idx];
+                // Only compact once current viewport has completely scrolled past this strip
+                if (strip.GlobalStart + strip.Length > currentGlobalOffset || strip.Bitmap == null)
+                {
+                    idx--;
+                    continue;
+                }
+
+                int neededLen = strip.Length;
+                foreach (HistorySnapshot snap in _undoStack)
+                {
+                    if (snap.StripCountBefore - 1 == idx && snap.LastStripLengthBefore > neededLen)
+                    {
+                        neededLen = snap.LastStripLengthBefore;
+                    }
+                }
+                if (neededLen <= 0)
+                {
+                    idx--;
+                    continue;
+                }
+
+                int bmpPrimary = isVert ? strip.Bitmap.Height : strip.Bitmap.Width;
+                if (bmpPrimary > neededLen + 48 && neededLen < (_primaryFrameDimension * 2) / 3)
+                {
+                    int safeLen = Math.Min(neededLen, bmpPrimary - strip.SrcOffset);
+                    if (safeLen > 0)
+                    {
+                        Bitmap cropped = CropStripBitmap(strip.Bitmap, _direction, strip.SrcOffset, safeLen);
+                        strip.Bitmap.Dispose();
+                        strip.Bitmap = cropped;
+                        strip.SrcOffset = 0;
+                        _strips[idx] = strip;
+                    }
+                }
+                idx--;
+            }
         }
 
         private static unsafe Bitmap CloneBitmapFast(Bitmap src)
@@ -777,18 +1740,23 @@ namespace SpanShot
             return dilated;
         }
 
-        private static int FindCleanSeamSlice(NormalizedFrame prev, NormalizedFrame curr, int activeStart, int activeEnd, int delta, bool[] crossMask)
+        private static int FindCleanSeamSlice(
+            NormalizedFrame prev, NormalizedFrame curr,
+            int activeStart, int activeEnd, int delta, bool[] crossMask,
+            int pxScale = 1, ViewportStaticMap staticMap = null)
         {
+            int scale = Math.Max(1, pxScale);
             int overlapStartInPrev = activeStart + delta;
-            int safeRightLimit = prev.PrimaryLen - (prev.PrimaryLen >= 200 ? 24 : 6);
-            int maxCut = (safeRightLimit > overlapStartInPrev + 8) ? Math.Min(activeEnd, safeRightLimit) : activeEnd;
+            int safeRightLimit = prev.PrimaryLen - (prev.PrimaryLen >= 200 * scale ? 24 * scale : 6 * scale);
+            int maxCut = (safeRightLimit > overlapStartInPrev + 8 * scale) ? Math.Min(activeEnd, safeRightLimit) : activeEnd;
 
-            int searchWindow = Math.Min(44, (maxCut - overlapStartInPrev) / 2);
+            int searchWindow = Math.Min(80 * scale, (maxCut - overlapStartInPrev) / 2);
             if (searchWindow <= 2) return maxCut;
 
-            int searchStart = Math.Max(overlapStartInPrev + 4, maxCut - searchWindow);
+            int searchStart = Math.Max(overlapStartInPrev + 4 * scale, maxCut - searchWindow);
             int bestSlice = maxCut - 1;
             double bestSeamCost = double.MaxValue;
+            ViewportStaticMap ovMap = (staticMap != null && staticMap.HasConfirmedOverlays) ? staticMap : null;
 
             for (int sPrev = searchStart; sPrev < maxCut; sPrev++)
             {
@@ -799,7 +1767,19 @@ namespace SpanShot
                 double gradPenalty = (prev.EdgeEnergy[sPrev] + curr.EdgeEnergy[sCurr]) * 0.45;
                 double textPenalty = (prev.TextComplexity[sPrev] + curr.TextComplexity[sCurr]) * 0.35;
 
-                double seamCost = diff * 2.0 + gradPenalty + textPenalty;
+                double overlayPenalty = 0.0;
+                if (ovMap != null)
+                {
+                    int bpP = Math.Min(ovMap.GridP - 1, sPrev / ovMap.BlockSize);
+                    int bpC = Math.Min(ovMap.GridP - 1, sCurr / ovMap.BlockSize);
+                    int ovHits = ovMap.PrimaryOverlayCount[bpP] + ovMap.PrimaryOverlayCount[bpC];
+                    if (ovHits > 0)
+                    {
+                        overlayPenalty = 40.0 * ovHits;
+                    }
+                }
+
+                double seamCost = diff * 2.0 + gradPenalty + textPenalty + overlayPenalty;
                 if (seamCost < bestSeamCost)
                 {
                     bestSeamCost = seamCost;
@@ -1116,8 +2096,10 @@ namespace SpanShot
             return maxDiff;
         }
 
-        private static int DetectStickyHeadStrict(NormalizedFrame prev, NormalizedFrame curr, int maxHead, bool[] crossMask)
+        private static int DetectStickyHeadStrict(NormalizedFrame prev, NormalizedFrame curr, int maxHead, bool[] crossMask, int pxScale = 1)
         {
+            if (maxHead <= 0) return 0;
+            int scale = Math.Max(1, pxScale);
             bool[] sliceMovedArr = new bool[maxHead];
             bool[] statTextArr = new bool[maxHead];
             int totalStatCount = 0;
@@ -1140,11 +2122,12 @@ namespace SpanShot
                         totalStatTextSlices++;
 
                         int recentText = 0;
-                        for (int j = Math.Max(0, s - 23); j <= s; j++)
+                        int jStart = Math.Max(0, s - (24 * scale - 1));
+                        for (int j = jStart; j <= s; j++)
                         {
                             if (statTextArr[j]) recentText++;
                         }
-                        if (recentText >= 5 && totalStatCount * 100 >= (s + 1) * 72)
+                        if (recentText >= 5 * scale && totalStatCount * 100 >= (s + 1) * 72)
                         {
                             lastStatTextClusterSlice = s + 1;
                         }
@@ -1154,7 +2137,7 @@ namespace SpanShot
 
             int lastTransitionSlice = lastStatTextClusterSlice;
             int stationaryTextSlices = totalStatTextSlices;
-            int startScan = (lastStatTextClusterSlice >= 24) ? Math.Max(0, lastStatTextClusterSlice - 4) : 0;
+            int startScan = (lastStatTextClusterSlice >= 24 * scale) ? Math.Max(0, lastStatTextClusterSlice - 4 * scale) : 0;
 
             int movingBurstCount = 0;
             int gapSlices = 0;
@@ -1167,7 +2150,7 @@ namespace SpanShot
                     if (movingBurstCount > 0)
                     {
                         gapSlices++;
-                        if (gapSlices > 3)
+                        if (gapSlices > 3 * scale)
                         {
                             movingBurstCount = 0;
                             gapSlices = 0;
@@ -1178,7 +2161,7 @@ namespace SpanShot
                     if (movingBurstCount == 0)
                     {
                         if ((prev.EdgeEnergy[s] >= 2 && curr.EdgeEnergy[s] >= 2) ||
-                            (stationaryTextSlices >= 6 && prev.EdgeEnergy[s] >= 1 && curr.EdgeEnergy[s] >= 1))
+                            (stationaryTextSlices >= 6 * scale && prev.EdgeEnergy[s] >= 1 && curr.EdgeEnergy[s] >= 1))
                         {
                             lastTransitionSlice = Math.Max(lastTransitionSlice, s + 1);
                         }
@@ -1190,19 +2173,19 @@ namespace SpanShot
                     movingBurstCount++;
                     gapSlices = 0;
 
-                    if (movingBurstCount >= 6)
+                    if (movingBurstCount >= 6 * scale)
                     {
                         int moveStart = firstMovingSlice;
-                        if (stationaryTextSlices >= 8 && moveStart >= 32 && moveStart - lastTransitionSlice <= 24)
+                        if (stationaryTextSlices >= 8 * scale && moveStart >= 32 * scale && moveStart - lastTransitionSlice <= 24 * scale)
                         {
-                            lastTransitionSlice = Math.Max(lastTransitionSlice, moveStart - 2);
+                            lastTransitionSlice = Math.Max(lastTransitionSlice, moveStart - 2 * scale);
                         }
-                        else if (stationaryTextSlices >= 8 && lastTransitionSlice == lastStatTextClusterSlice && moveStart > lastTransitionSlice)
+                        else if (stationaryTextSlices >= 8 * scale && lastTransitionSlice == lastStatTextClusterSlice && moveStart > lastTransitionSlice)
                         {
-                            lastTransitionSlice = Math.Min(moveStart - 2, lastStatTextClusterSlice + 18);
+                            lastTransitionSlice = Math.Min(moveStart - 2 * scale, lastStatTextClusterSlice + 18 * scale);
                         }
-                        else if (moveStart >= 12 && SliceMeanLumaDifference(prev, 0, moveStart - 1) < 1.5 &&
-                                 Math.Abs(SliceMeanLuma(prev, moveStart / 2) - SliceMeanLuma(prev, Math.Min(prev.PrimaryLen - 1, moveStart + 20))) > 12.0)
+                        else if (moveStart >= 12 * scale && SliceMeanLumaDifference(prev, 0, moveStart - 1) < 1.5 &&
+                                 Math.Abs(SliceMeanLuma(prev, moveStart / 2) - SliceMeanLuma(prev, Math.Min(prev.PrimaryLen - 1, moveStart + 20 * scale))) > 12.0)
                         {
                             lastTransitionSlice = moveStart;
                         }
@@ -1211,11 +2194,12 @@ namespace SpanShot
                 }
             }
 
-            return lastTransitionSlice >= 8 ? lastTransitionSlice : 0;
+            return lastTransitionSlice >= 8 * scale ? lastTransitionSlice : 0;
         }
 
-        private static int DetectStickyTailStrict(NormalizedFrame prev, NormalizedFrame curr, int maxTail, bool[] crossMask)
+        private static int DetectStickyTailStrict(NormalizedFrame prev, NormalizedFrame curr, int maxTail, bool[] crossMask, int pxScale = 1)
         {
+            int scale = Math.Max(1, pxScale);
             int len = prev.PrimaryLen;
             int lastTransitionTail = 0;
             int stationaryTextSlices = 0;
@@ -1230,15 +2214,15 @@ namespace SpanShot
                     {
                         stationaryTextSlices++;
                     }
-                    if (prev.EdgeEnergy[s] >= 2 && curr.EdgeEnergy[s] >= 2 && (i < 22 || stationaryTextSlices >= 4))
+                    if (prev.EdgeEnergy[s] >= 2 && curr.EdgeEnergy[s] >= 2 && (i < 22 * scale || stationaryTextSlices >= 4 * scale))
                     {
                         lastTransitionTail = i + 1;
                     }
                 }
                 else
                 {
-                    if (i >= 10 && SliceMeanLumaDifference(prev, len - 1, s + 1) < 1.5 &&
-                        Math.Abs(SliceMeanLuma(prev, len - 1 - i / 2) - SliceMeanLuma(prev, Math.Max(0, s - 20))) > 12.0)
+                    if (i >= 10 * scale && SliceMeanLumaDifference(prev, len - 1, s + 1) < 1.5 &&
+                        Math.Abs(SliceMeanLuma(prev, len - 1 - i / 2) - SliceMeanLuma(prev, Math.Max(0, s - 20 * scale))) > 12.0)
                     {
                         lastTransitionTail = i;
                     }
@@ -1246,7 +2230,7 @@ namespace SpanShot
                 }
             }
 
-            return lastTransitionTail >= 8 ? lastTransitionTail : 0;
+            return lastTransitionTail >= 8 * scale ? lastTransitionTail : 0;
         }
 
         private static double SliceMeanLuma(NormalizedFrame f, int s)
@@ -1779,8 +2763,8 @@ namespace SpanShot
             int meanTextComp = (int)Math.Max(4, totalTextComp / Math.Max(1, activeLen));
 
             // Precompute cross-axis pixel ranges & prefix count of important slices (used by fast-path & Stage 2)
-            int crossStart = Math.Min(LEADING_BORDER_MARGIN, _crossDimension / 8);
-            int crossEnd = Math.Max(crossStart + 8, _crossDimension - Math.Min(SCROLLBAR_MARGIN, _crossDimension / 5));
+            int crossStart = Math.Min(LEADING_BORDER_MARGIN * _pxScale, _crossDimension / 8);
+            int crossEnd = Math.Max(crossStart + 8, _crossDimension - Math.Min(SCROLLBAR_MARGIN * _pxScale, _crossDimension / 5));
             int activeCrossSpan = Math.Max(1, crossEnd - crossStart);
 
             PixelRange[] band0Ranges;
@@ -2491,6 +3475,8 @@ namespace SpanShot
             int[] currEnergy = currNorm.EdgeEnergy;
             int b0RangeCount = band0Ranges.Length;
             int b1RangeCount = band1Ranges.Length;
+            ViewportStaticMap ovMap = (_staticMap != null && _staticMap.HasConfirmedOverlays) ? _staticMap : null;
+            int ovBSize = ovMap != null ? ovMap.BlockSize : 1;
 
             for (int sPrev = overlapStartInPrev; sPrev < activeEnd; sPrev++)
             {
@@ -2515,6 +3501,10 @@ namespace SpanShot
                 {
                     continue;
                 }
+
+                int bpPrev = ovMap != null ? Math.Min(ovMap.GridP - 1, sPrev / ovBSize) : 0;
+                int bpCurr = ovMap != null ? Math.Min(ovMap.GridP - 1, sCurr / ovBSize) : 0;
+                bool checkOverlayMask = ovMap != null && (ovMap.PrimaryOverlayCount[bpPrev] > 0 || ovMap.PrimaryOverlayCount[bpCurr] > 0);
 
                 double rowWeight = (textComp >= meanTextComp) ? 10.0 : (energy >= meanEnergy ? 4.0 : 0.5);
 
@@ -2541,6 +3531,11 @@ namespace SpanShot
                         int xEnd = band0Ranges[r].End;
                         for (int x = band0Ranges[r].Start; x < xEnd; x += crossStep)
                         {
+                            if (checkOverlayMask)
+                            {
+                                int bc = x / ovBSize;
+                                if (ovMap.IsEffectiveOverlay(bpPrev, bc) || ovMap.IsEffectiveOverlay(bpCurr, bc)) continue;
+                            }
                             int idx = x << 2;
                             int lumaPrev = rowPrev[idx + 1];
                             int lumaCurr = rowCurr[idx + 1];
@@ -2594,6 +3589,11 @@ namespace SpanShot
                         int xEnd = band1Ranges[r].End;
                         for (int x = band1Ranges[r].Start; x < xEnd; x += crossStep)
                         {
+                            if (checkOverlayMask)
+                            {
+                                int bc = x / ovBSize;
+                                if (ovMap.IsEffectiveOverlay(bpPrev, bc) || ovMap.IsEffectiveOverlay(bpCurr, bc)) continue;
+                            }
                             int idx = x << 2;
                             int lumaPrev = rowPrev[idx + 1];
                             int lumaCurr = rowCurr[idx + 1];
@@ -2658,6 +3658,11 @@ namespace SpanShot
                         int yEnd = band0Ranges[r].End;
                         for (int y = band0Ranges[r].Start; y < yEnd; y += crossStep)
                         {
+                            if (checkOverlayMask)
+                            {
+                                int bc = y / ovBSize;
+                                if (ovMap.IsEffectiveOverlay(bpPrev, bc) || ovMap.IsEffectiveOverlay(bpCurr, bc)) continue;
+                            }
                             byte* rowPtrPrev = ptrPrev + y * stridePrev;
                             byte* rowPtrCurr = ptrCurr + y * strideCurr;
                             byte* pxPrev = rowPtrPrev + xPrevOffset;
@@ -2719,6 +3724,11 @@ namespace SpanShot
                         int yEnd = band1Ranges[r].End;
                         for (int y = band1Ranges[r].Start; y < yEnd; y += crossStep)
                         {
+                            if (checkOverlayMask)
+                            {
+                                int bc = y / ovBSize;
+                                if (ovMap.IsEffectiveOverlay(bpPrev, bc) || ovMap.IsEffectiveOverlay(bpCurr, bc)) continue;
+                            }
                             byte* rowPtrPrev = ptrPrev + y * stridePrev;
                             byte* rowPtrCurr = ptrCurr + y * strideCurr;
                             byte* pxPrev = rowPtrPrev + xPrevOffset;
@@ -2988,10 +3998,11 @@ namespace SpanShot
             return weightSum > 0 ? (double)diff / weightSum : 0.0;
         }
 
-        private static unsafe NormalizedFrame ExtractNormalizedFrame(Bitmap bmp, ScrollDirection direction)
+        private static unsafe NormalizedFrame ExtractNormalizedFrame(Bitmap bmp, ScrollDirection direction, int pxScale = 1)
         {
             int width = bmp.Width;
             int height = bmp.Height;
+            int scale = Math.Max(1, pxScale);
 
             int primaryLen = direction == ScrollDirection.Vertical ? height : width;
             int crossLen = direction == ScrollDirection.Vertical ? width : height;
@@ -3005,8 +4016,8 @@ namespace SpanShot
             int[] textComplexity = new int[primaryLen];
             ulong[] rowHash = new ulong[primaryLen];
 
-            int crossStart = Math.Min(LEADING_BORDER_MARGIN, crossLen / 8);
-            int crossEnd = Math.Max(crossStart + 4, crossLen - Math.Min(SCROLLBAR_MARGIN, crossLen / 5));
+            int crossStart = Math.Min(LEADING_BORDER_MARGIN * scale, crossLen / 8);
+            int crossEnd = Math.Max(crossStart + 4, crossLen - Math.Min(SCROLLBAR_MARGIN * scale, crossLen / 5));
             int activeCrossSpan = Math.Max(1, crossEnd - crossStart);
 
             // Precompute bin boundaries
@@ -3280,7 +4291,9 @@ namespace SpanShot
         {
             ClearUndoStack();
             ClearLastUnmatched();
+            DisposeStaticAnchor();
             DisposePreviewCanvas();
+            _staticMap = null;
             if (_prevBitmap != null)
             {
                 _prevBitmap.Dispose();

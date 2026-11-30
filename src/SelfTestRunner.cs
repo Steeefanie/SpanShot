@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -20,11 +21,13 @@ namespace SpanShot
             bool tHorizPass = TestSparseExcelTableHorizontalStitchingNoLineShift();
             bool webTablePass = TestEnterpriseWebTableWithWideFrozenLeftAndStaticTopBottom();
             bool v120Pass = TestV120FeaturesAndLocalization();
+            bool floatOverlayPass = TestRetinaFloatingButtonsAndOverlaysElimination();
+            bool edgeOverlayPass = TestEdgeCaseOverlaysFrostedHeaderAndStaticSidebar();
 
             Console.WriteLine("----------------------------------------------------");
-            if (vPass && hPass && sPass && tVertPass && tHorizPass && webTablePass && v120Pass)
+            if (vPass && hPass && sPass && tVertPass && tHorizPass && webTablePass && v120Pass && floatOverlayPass && edgeOverlayPass)
             {
-                Console.WriteLine("OVERALL RESULT: ALL 7 TEST SUITES PASSED (100% Pixel-Exact + v1.2.1 Parity Verified)");
+                Console.WriteLine("OVERALL RESULT: ALL 9 TEST SUITES PASSED (100% Pixel-Exact, 0 Line Shift, 0 Floating Ghosting)");
                 return 0;
             }
             else
@@ -760,12 +763,12 @@ namespace SpanShot
 
         private static bool TestV120FeaturesAndLocalization()
         {
-            Console.WriteLine("\n[Test 7] v1.2.1 Parity (Version + 10-Language L10n + Window Shadow PNG + Ceramic Icon & Transparent Tray)");
+            Console.WriteLine("\n[Test 7] v1.2.2 Parity (Version + 10-Language L10n + Window Shadow PNG + Ceramic Icon & Transparent Tray)");
 
             // 1. Version check
-            if (!string.Equals(UpdateManager.CurrentVersion, "1.2.1", StringComparison.Ordinal))
+            if (!string.Equals(UpdateManager.CurrentVersion, "1.2.2", StringComparison.Ordinal))
             {
-                Console.WriteLine("  -> [FAIL] Expected version 1.2.1, got: " + UpdateManager.CurrentVersion);
+                Console.WriteLine("  -> [FAIL] Expected version 1.2.2, got: " + UpdateManager.CurrentVersion);
                 return false;
             }
             Console.WriteLine("  Version Check: v" + UpdateManager.CurrentVersion + " OK");
@@ -902,7 +905,441 @@ namespace SpanShot
                 Console.WriteLine("  Ceramic-White AppIcon & Transparent TrayIcon Verified OK");
             }
 
-            Console.WriteLine("  -> [PASS] All v1.2.1 Parity Checks Verified!");
+            Console.WriteLine("  -> [PASS] All v1.2.2 Parity Checks Verified!");
+            return true;
+        }
+
+        private static unsafe int CountRegionMismatchedPixels(Bitmap a, Bitmap b, int y0, int y1, int x0, int x1)
+        {
+            int w = Math.Min(a.Width, b.Width);
+            int h = Math.Min(a.Height, b.Height);
+            int cy0 = Math.Max(0, y0);
+            int cy1 = Math.Min(h, y1);
+            int cx0 = Math.Max(0, x0);
+            int cx1 = Math.Min(w, x1);
+            if (cy0 >= cy1 || cx0 >= cx1) return 0;
+
+            BitmapData da = a.LockBits(new Rectangle(0, 0, a.Width, a.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            BitmapData db = b.LockBits(new Rectangle(0, 0, b.Width, b.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            int mismatches = 0;
+            try
+            {
+                byte* pa = (byte*)da.Scan0;
+                byte* pb = (byte*)db.Scan0;
+                for (int y = cy0; y < cy1; y++)
+                {
+                    int* rowA = (int*)(pa + y * da.Stride);
+                    int* rowB = (int*)(pb + y * db.Stride);
+                    for (int x = cx0; x < cx1; x++)
+                    {
+                        if (rowA[x] != rowB[x]) mismatches++;
+                    }
+                }
+            }
+            finally
+            {
+                b.UnlockBits(db);
+                a.UnlockBits(da);
+            }
+            return mismatches;
+        }
+
+        private static void FillBorderRect(Graphics g, Color color, int x, int y, int w, int h, int thickness)
+        {
+            using (SolidBrush b = new SolidBrush(color))
+            {
+                g.FillRectangle(b, x, y, w, thickness);
+                g.FillRectangle(b, x, y + h - thickness, w, thickness);
+                g.FillRectangle(b, x, y, thickness, h);
+                g.FillRectangle(b, x + w - thickness, y, thickness, h);
+            }
+        }
+
+        /// <summary>
+        /// Tests elimination of real-world floating UI overlays at 2x HiDPI across mixed 30fps small &amp; large steps:
+        /// - Bottom-center white circular/square "Scroll to Bottom ↓" button with subtle border &amp; drop shadow
+        /// - Bottom sticky chat input box with padding &amp; blinking text cursor
+        /// - Top-center floating "3 New Msgs" pill
+        /// - Mid-screen right-edge floating "AI" FAB (requires true 2D bidirectional clean-frame patching)
+        /// - Delayed "Back to Top ↑" floating button appearing only from Frame 3 onward
+        /// </summary>
+        private static bool TestRetinaFloatingButtonsAndOverlaysElimination()
+        {
+            Console.WriteLine("\n[Test 8] HiDPI 2x Floating Buttons & Overlays Elimination (Bottom Down/Up FAB + Mid FAB + Top Pill + Sticky Input)");
+
+            int vw = 1000;
+            int vh = 800;
+            int fullDocH = 3200;
+
+            using (Bitmap cleanDoc = new Bitmap(vw, fullDocH, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(cleanDoc))
+                using (Font textFont = new Font("Segoe UI", 22f, FontStyle.Regular, GraphicsUnit.Pixel))
+                {
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    g.Clear(Color.White);
+                    for (int y = 16; y < fullDocH - 56; y += 60)
+                    {
+                        int idx = y / 60;
+                        Color rowBg = (idx % 2 == 0) ? Color.White : Color.FromArgb(246, 249, 254);
+                        using (SolidBrush rb = new SolidBrush(rowBg))
+                        {
+                            g.FillRectangle(rb, 24, y, vw - 64, 52);
+                        }
+                        Color tagCol = Color.FromArgb((idx * 61 + 40) % 210, (idx * 97 + 30) % 180, (idx * 43 + 50) % 220);
+                        using (SolidBrush tb = new SolidBrush(tagCol))
+                        {
+                            g.FillRectangle(tb, 40, y + 10, 56, 32);
+                        }
+                        string msg = string.Format("Message #{0:D3} — HiDPI scroll content verification line [offset={1}]", idx, y);
+                        using (SolidBrush fg = new SolidBrush(Color.FromArgb(24, 28, 36)))
+                        {
+                            g.DrawString(msg, textFont, fg, 112, y + 12);
+                        }
+                    }
+                }
+
+                using (StitchEngine engine = new StitchEngine(ScrollDirection.Vertical))
+                using (Font pillFont = new Font("Segoe UI", 18f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (Font fabFont = new Font("Segoe UI", 22f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (Font inputFont = new Font("Segoe UI", 18f, FontStyle.Regular, GraphicsUnit.Pixel))
+                {
+                    int[] steps = new int[] { 0, 48, 54, 46, 150, 56, 170, 165, 52, 185, 160, 145, 175, 155 };
+                    int scrollY = 0;
+                    double totalPushMs = 0.0;
+                    Stopwatch sw = new Stopwatch();
+
+                    for (int i = 0; i < steps.Length; i++)
+                    {
+                        int step = steps[i];
+                        scrollY += step;
+
+                        using (Bitmap frame = cleanDoc.Clone(new Rectangle(0, scrollY, vw, vh), PixelFormat.Format32bppArgb))
+                        {
+                            using (Graphics g = Graphics.FromImage(frame))
+                            {
+                                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+
+                                // 1. Top floating pill ("3 New Msgs") at y=[24..64], x=[410..590]
+                                using (SolidBrush b = new SolidBrush(Color.FromArgb(0, 122, 255)))
+                                    g.FillRectangle(b, 410, 24, 180, 40);
+                                g.DrawString("3 New Msgs", pillFont, Brushes.White, 434, 32);
+
+                                // 2. Mid-screen right-edge floating FAB at y=[360..424], x=[892..956]
+                                using (SolidBrush b = new SolidBrush(Color.FromArgb(44, 48, 60)))
+                                    g.FillRectangle(b, 892, 360, 64, 64);
+                                g.DrawString("AI", fabFont, Brushes.White, 910, 378);
+
+                                // 3. Bottom-center white "Scroll to Bottom ↓" button with subtle border & shadow at y=[636..704], x=[466..534]
+                                using (SolidBrush sb = new SolidBrush(Color.FromArgb(230, 233, 238)))
+                                    g.FillRectangle(sb, 463, 639, 74, 70);
+                                g.FillRectangle(Brushes.White, 466, 636, 68, 68);
+                                FillBorderRect(g, Color.FromArgb(196, 202, 210), 466, 636, 68, 68, 2);
+                                using (SolidBrush ab = new SolidBrush(Color.FromArgb(40, 44, 52)))
+                                {
+                                    g.FillRectangle(ab, 498, 652, 4, 32);
+                                    g.FillRectangle(ab, 488, 674, 24, 4);
+                                }
+
+                                // 4. Delayed "Back to Top ↑" floating button appearing only from Frame 3 onward at y=[636..704], x=[880..948]
+                                if (i >= 3)
+                                {
+                                    using (SolidBrush tb = new SolidBrush(Color.FromArgb(245, 246, 250)))
+                                        g.FillRectangle(tb, 880, 636, 68, 68);
+                                    FillBorderRect(g, Color.FromArgb(160, 168, 180), 880, 636, 68, 68, 2);
+                                    using (SolidBrush fg = new SolidBrush(Color.FromArgb(30, 30, 36)))
+                                        g.DrawString("TOP", pillFont, fg, 892, 656);
+                                }
+
+                                // 5. Bottom sticky chat input bar at y=[720..800] with padding and blinking cursor
+                                using (SolidBrush ib = new SolidBrush(Color.FromArgb(248, 249, 251)))
+                                    g.FillRectangle(ib, 0, 720, vw, 80);
+                                using (SolidBrush db = new SolidBrush(Color.FromArgb(218, 222, 230)))
+                                    g.FillRectangle(db, 0, 720, vw, 2);
+                                g.FillRectangle(Brushes.White, 24, 734, vw - 160, 48);
+                                FillBorderRect(g, Color.FromArgb(206, 210, 218), 24, 734, vw - 160, 48, 2);
+                                using (SolidBrush ph = new SolidBrush(Color.FromArgb(150, 156, 166)))
+                                    g.DrawString("Type a message...", inputFont, ph, 42, 746);
+                                if (i % 2 == 0)
+                                {
+                                    using (SolidBrush cb = new SolidBrush(Color.FromArgb(0, 122, 255)))
+                                        g.FillRectangle(cb, 40, 744, 3, 28);
+                                }
+                            }
+
+                            sw.Restart();
+                            StitchResult res = engine.PushFrame(frame, 2.0);
+                            sw.Stop();
+                            if (i > 0)
+                            {
+                                totalPushMs += sw.Elapsed.TotalMilliseconds;
+                                int err = Math.Abs(res.DeltaPixels - step);
+                                if (res.Status != StitchStatus.Stitched || err > 1)
+                                {
+                                    Console.WriteLine("  [FAIL] Step {0}: exp={1} got={2} status={3}", i, step, res.DeltaPixels, res.Status);
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+
+                    int expectedTotalH = vh + scrollY;
+                    using (Bitmap stitched = engine.RenderStitchedBitmap())
+                    {
+                        if (stitched == null || Math.Abs(stitched.Height - expectedTotalH) > 4)
+                        {
+                            Console.WriteLine("  [FAIL] Stitched height {0} != expected {1}", stitched != null ? stitched.Height : -1, expectedTotalH);
+                            return false;
+                        }
+
+                        int checkStart = 100;
+                        int checkEnd = Math.Min(stitched.Height, expectedTotalH) - 200;
+                        int bodyMismatches = CountRegionMismatchedPixels(stitched, cleanDoc, checkStart, checkEnd, 16, vw - 36);
+                        int totalChecked = (checkEnd - checkStart) * (vw - 52);
+                        double avgMs = totalPushMs / (steps.Length - 1);
+
+                        Console.WriteLine("  Stitched {0}x{1} (avg {2:F2}ms/frame) | Body overlay check [{3}..{4}): {5} mismatched pixels out of {6}",
+                            stitched.Width, stitched.Height, avgMs, checkStart, checkEnd, bodyMismatches, totalChecked);
+
+                        if (bodyMismatches != 0)
+                        {
+                            Console.WriteLine("  -> [FAIL] Floating button or sticky overlay leaked into stitched body!");
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            Console.WriteLine("  -> [PASS] All Floating Buttons & Overlays Completely Eliminated (0 Ghost Pixels)!");
+            return true;
+        }
+
+        private static Bitmap BuildEdgeOverlayTestDoc(int vw, int fullH, bool pureWhiteMargin)
+        {
+            Bitmap doc = new Bitmap(vw, fullH, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(doc))
+            using (Font textFont = new Font("Segoe UI", 20f, FontStyle.Regular, GraphicsUnit.Pixel))
+            {
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                g.Clear(Color.White);
+                for (int y = 16; y < fullH - 56; y += 60)
+                {
+                    int idx = y / 60;
+                    if (!pureWhiteMargin)
+                    {
+                        Color rowBg = (idx % 2 == 0) ? Color.White : Color.FromArgb(246, 249, 254);
+                        using (SolidBrush rb = new SolidBrush(rowBg))
+                        {
+                            g.FillRectangle(rb, 24, y, vw - 64, 52);
+                        }
+                    }
+                    Color tagCol = Color.FromArgb((idx * 61 + 40) % 210, (idx * 97 + 30) % 180, (idx * 43 + 50) % 220);
+                    using (SolidBrush tb = new SolidBrush(tagCol))
+                    {
+                        g.FillRectangle(tb, 40, y + 10, 52, 32);
+                    }
+                    string line = string.Format("Item #{0:D3} — Edge overlay verification row [y={1}]", idx, y);
+                    using (SolidBrush fg = new SolidBrush(Color.FromArgb(24, 28, 36)))
+                    {
+                        g.DrawString(line, textFont, fg, 108, y + 12);
+                    }
+                }
+            }
+            return doc;
+        }
+
+        private static unsafe void ApplyFrostedHeaderBlend(Bitmap bmp, int headerH)
+        {
+            int w = bmp.Width;
+            int h = Math.Min(headerH, bmp.Height);
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            try
+            {
+                byte* scan0 = (byte*)bd.Scan0;
+                for (int y = 0; y < h; y++)
+                {
+                    byte* row = scan0 + y * bd.Stride;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int off = x << 2;
+                        row[off] = (byte)((row[off] * 28 + 252 * 72) / 100);
+                        row[off + 1] = (byte)((row[off + 1] * 28 + 246 * 72) / 100);
+                        row[off + 2] = (byte)((row[off + 2] * 28 + 244 * 72) / 100);
+                    }
+                }
+            }
+            finally
+            {
+                bmp.UnlockBits(bd);
+            }
+        }
+
+        /// <summary>
+        /// Tests three hard real-world edge cases at 2x HiDPI:
+        /// (a) 30fps tiny constant 26px steps x 35 frames with an 88px tall bottom ↓ button + pure-white right-margin FAB
+        /// (b) Translucent frosted-glass sticky header (alpha=0.72) blended over scrolling content
+        /// (c) Static 220px left sidebar preserved intact while right scrolling pane's floating ↓ button is eliminated
+        /// </summary>
+        private static bool TestEdgeCaseOverlaysFrostedHeaderAndStaticSidebar()
+        {
+            Console.WriteLine("\n[Test 9] Edge Overlays (30fps Tiny Steps + Pure-White Margin + Frosted Header + Static Left Sidebar)");
+
+            int vw = 1000;
+            int vh = 800;
+            int fullH = 2600;
+
+            int misA = -1;
+            int misB = -1;
+            int misCRight = -1;
+            int misCSidebar = -1;
+
+            using (Font bold20 = new Font("Segoe UI", 20f, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font bold24 = new Font("Segoe UI", 24f, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (Font bold18 = new Font("Segoe UI", 18f, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                // (a) 30fps tiny constant 26px steps x 35 frames + 88px tall ↓ button + pure-white margin FAB
+                using (Bitmap marginDoc = BuildEdgeOverlayTestDoc(vw, fullH, true))
+                using (StitchEngine engA = new StitchEngine(ScrollDirection.Vertical))
+                {
+                    int syA = 0;
+                    for (int i = 0; i <= 35; i++)
+                    {
+                        int step = (i == 0) ? 0 : 26;
+                        syA += step;
+                        using (Bitmap f = marginDoc.Clone(new Rectangle(0, syA, vw, vh), PixelFormat.Format32bppArgb))
+                        {
+                            using (Graphics g = Graphics.FromImage(f))
+                            {
+                                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                                g.FillRectangle(Brushes.White, 450, 690, 88, 88);
+                                FillBorderRect(g, Color.FromArgb(170, 176, 186), 450, 690, 88, 88, 2);
+                                using (SolidBrush ab = new SolidBrush(Color.FromArgb(30, 34, 42)))
+                                {
+                                    g.FillRectangle(ab, 492, 712, 4, 44);
+                                    g.FillRectangle(ab, 478, 742, 32, 4);
+                                }
+                                using (SolidBrush ub = new SolidBrush(Color.FromArgb(36, 40, 50)))
+                                    g.FillRectangle(ub, 860, 690, 68, 68);
+                                g.DrawString("UP", bold20, Brushes.White, 876, 710);
+                            }
+                            StitchResult r = engA.PushFrame(f, 2.0);
+                            if (i > 0 && (r.Status != StitchStatus.Stitched || Math.Abs(r.DeltaPixels - step) > 1))
+                            {
+                                Console.WriteLine("  [FAIL] Case (a) step {0}: status={1} delta={2}", i, r.Status, r.DeltaPixels);
+                                return false;
+                            }
+                        }
+                    }
+                    using (Bitmap stA = engA.RenderStitchedBitmap())
+                    {
+                        if (stA == null) return false;
+                        misA = CountRegionMismatchedPixels(stA, marginDoc, 40, stA.Height - 130, 16, vw - 36);
+                    }
+                }
+
+                // (b) Translucent frosted-glass sticky header (alpha=0.72)
+                using (Bitmap fullDoc = BuildEdgeOverlayTestDoc(vw, fullH, false))
+                {
+                    using (StitchEngine engB = new StitchEngine(ScrollDirection.Vertical))
+                    {
+                        int[] stepsB = new int[] { 0, 110, 145, 95, 160, 130, 140, 120 };
+                        int syB = 0;
+                        for (int i = 0; i < stepsB.Length; i++)
+                        {
+                            int step = stepsB[i];
+                            syB += step;
+                            using (Bitmap f = fullDoc.Clone(new Rectangle(0, syB, vw, vh), PixelFormat.Format32bppArgb))
+                            {
+                                ApplyFrostedHeaderBlend(f, 88);
+                                using (Graphics g = Graphics.FromImage(f))
+                                {
+                                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                                    using (SolidBrush lb = new SolidBrush(Color.FromArgb(210, 214, 222)))
+                                        g.FillRectangle(lb, 0, 86, vw, 2);
+                                    using (SolidBrush fg = new SolidBrush(Color.FromArgb(20, 24, 36)))
+                                        g.DrawString("Frosted Glass Navigation Bar", bold24, fg, 32, 28);
+                                }
+                                StitchResult r = engB.PushFrame(f, 2.0);
+                                if (i > 0 && (r.Status != StitchStatus.Stitched || Math.Abs(r.DeltaPixels - step) > 1))
+                                {
+                                    Console.WriteLine("  [FAIL] Case (b) step {0}: status={1} delta={2}", i, r.Status, r.DeltaPixels);
+                                    return false;
+                                }
+                            }
+                        }
+                        using (Bitmap stB = engB.RenderStitchedBitmap())
+                        {
+                            if (stB == null) return false;
+                            misB = CountRegionMismatchedPixels(stB, fullDoc, 110, stB.Height - 40, 16, vw - 36);
+                        }
+                    }
+
+                    // (c) Static 220px left sidebar preserved while right pane's floating ↓ button is eliminated
+                    int sidebarW = 220;
+                    using (Bitmap sidebarRef = new Bitmap(sidebarW, vh, PixelFormat.Format32bppArgb))
+                    using (StitchEngine engC = new StitchEngine(ScrollDirection.Vertical))
+                    {
+                        using (Graphics sg = Graphics.FromImage(sidebarRef))
+                        {
+                            sg.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                            sg.Clear(Color.FromArgb(242, 244, 248));
+                            for (int k = 0; k < 12; k++)
+                            {
+                                using (SolidBrush ib = new SolidBrush(Color.FromArgb(230, 234, 242)))
+                                    sg.FillRectangle(ib, 16, 20 + k * 62, 188, 42);
+                                using (SolidBrush fg = new SolidBrush(Color.FromArgb(40, 46, 60)))
+                                    sg.DrawString(string.Format("# channel-{0:D2}", k), bold18, fg, 26, 30 + k * 62);
+                            }
+                        }
+
+                        int[] stepsC = new int[] { 0, 120, 145, 135, 150, 125, 140 };
+                        int syC = 0;
+                        for (int i = 0; i < stepsC.Length; i++)
+                        {
+                            int step = stepsC[i];
+                            syC += step;
+                            using (Bitmap f = fullDoc.Clone(new Rectangle(0, syC, vw, vh), PixelFormat.Format32bppArgb))
+                            {
+                                using (Graphics g = Graphics.FromImage(f))
+                                {
+                                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                                    g.DrawImageUnscaled(sidebarRef, 0, 0);
+                                    using (SolidBrush lb = new SolidBrush(Color.FromArgb(205, 210, 220)))
+                                        g.FillRectangle(lb, sidebarW - 2, 0, 2, vh);
+                                    g.FillRectangle(Brushes.White, 580, 690, 68, 68);
+                                    FillBorderRect(g, Color.FromArgb(170, 176, 186), 580, 690, 68, 68, 2);
+                                    using (SolidBrush fg = new SolidBrush(Color.FromArgb(30, 34, 42)))
+                                        g.DrawString("DN", bold20, fg, 594, 710);
+                                }
+                                StitchResult r = engC.PushFrame(f, 2.0);
+                                if (i > 0 && (r.Status != StitchStatus.Stitched || Math.Abs(r.DeltaPixels - step) > 1))
+                                {
+                                    Console.WriteLine("  [FAIL] Case (c) step {0}: status={1} delta={2}", i, r.Status, r.DeltaPixels);
+                                    return false;
+                                }
+                            }
+                        }
+                        using (Bitmap stC = engC.RenderStitchedBitmap())
+                        {
+                            if (stC == null) return false;
+                            misCRight = CountRegionMismatchedPixels(stC, fullDoc, 40, stC.Height - 130, sidebarW + 20, vw - 36);
+                            misCSidebar = CountRegionMismatchedPixels(stC, sidebarRef, 20, 400, 16, sidebarW - 20);
+                        }
+                    }
+                }
+            }
+
+            Console.WriteLine("  (a) 30fps Tiny Steps + Pure-White Margin mismatches: {0}", misA);
+            Console.WriteLine("  (b) Frosted-Glass Sticky Header mismatches: {0}", misB);
+            Console.WriteLine("  (c) Right Scrolling mismatches: {0} | Left Sidebar intact mismatches: {1}", misCRight, misCSidebar);
+
+            if (misA != 0 || misB != 0 || misCRight != 0 || misCSidebar != 0)
+            {
+                Console.WriteLine("  -> [FAIL] Edge overlay or sidebar preservation failed!");
+                return false;
+            }
+
+            Console.WriteLine("  -> [PASS] Edge Overlays & Static Sidebar Preservation Verified (0 Mismatches)!");
             return true;
         }
     }
