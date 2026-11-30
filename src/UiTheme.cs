@@ -671,7 +671,6 @@ namespace SpanShot
 
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
-            TopMost = true;
             ShowInTaskbar = false;
             DoubleBuffered = true;
             BackColor = UiTheme.ToolbarBg;
@@ -715,9 +714,20 @@ namespace SpanShot
 
         protected override bool ShowWithoutActivation { get { return true; } }
 
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == NativeMethods.WM_MOUSEACTIVATE)
+            {
+                m.Result = (IntPtr)NativeMethods.MA_NOACTIVATE;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            NativeMethods.EnsureTopMost(Handle);
             _timer.Start();
         }
 

@@ -24,7 +24,7 @@ namespace SpanShot
             Console.WriteLine("----------------------------------------------------");
             if (vPass && hPass && sPass && tVertPass && tHorizPass && webTablePass && v120Pass)
             {
-                Console.WriteLine("OVERALL RESULT: ALL 7 TEST SUITES PASSED (100% Pixel-Exact + v1.2.0 Parity Verified)");
+                Console.WriteLine("OVERALL RESULT: ALL 7 TEST SUITES PASSED (100% Pixel-Exact + v1.2.1 Parity Verified)");
                 return 0;
             }
             else
@@ -760,12 +760,12 @@ namespace SpanShot
 
         private static bool TestV120FeaturesAndLocalization()
         {
-            Console.WriteLine("\n[Test 7] v1.2.0 Parity (Version + 10-Language L10n + Window Shadow PNG + Ceramic Icon & Transparent Tray)");
+            Console.WriteLine("\n[Test 7] v1.2.1 Parity (Version + 10-Language L10n + Window Shadow PNG + Ceramic Icon & Transparent Tray)");
 
             // 1. Version check
-            if (!string.Equals(UpdateManager.CurrentVersion, "1.2.0", StringComparison.Ordinal))
+            if (!string.Equals(UpdateManager.CurrentVersion, "1.2.1", StringComparison.Ordinal))
             {
-                Console.WriteLine("  -> [FAIL] Expected version 1.2.0, got: " + UpdateManager.CurrentVersion);
+                Console.WriteLine("  -> [FAIL] Expected version 1.2.1, got: " + UpdateManager.CurrentVersion);
                 return false;
             }
             Console.WriteLine("  Version Check: v" + UpdateManager.CurrentVersion + " OK");
@@ -902,7 +902,7 @@ namespace SpanShot
                 Console.WriteLine("  Ceramic-White AppIcon & Transparent TrayIcon Verified OK");
             }
 
-            Console.WriteLine("  -> [PASS] All v1.2.0 Parity Checks Verified!");
+            Console.WriteLine("  -> [PASS] All v1.2.1 Parity Checks Verified!");
             return true;
         }
     }

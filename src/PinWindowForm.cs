@@ -34,7 +34,6 @@ namespace SpanShot
                 int borderPad = _hasTransparentCorners ? 0 : 2;
                 Location = new Point(initialLocation.Value.X - borderPad, initialLocation.Value.Y - borderPad);
             }
-            TopMost = true;
             ShowInTaskbar = false;
             DoubleBuffered = !_hasTransparentCorners;
             BackColor = Color.FromArgb(24, 28, 38);
@@ -57,11 +56,14 @@ namespace SpanShot
             ContextMenu = menu;
         }
 
+        protected override bool ShowWithoutActivation { get { return true; } }
+
         protected override CreateParams CreateParams
         {
             get
             {
                 CreateParams cp = base.CreateParams;
+                cp.ExStyle |= NativeMethods.WS_EX_TOPMOST;
                 if (_hasTransparentCorners)
                 {
                     cp.ExStyle |= NativeMethods.WS_EX_LAYERED;
@@ -73,6 +75,7 @@ namespace SpanShot
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            NativeMethods.EnsureTopMost(Handle);
             if (_hasTransparentCorners)
             {
                 RefreshLayeredBitmap();

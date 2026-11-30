@@ -39,6 +39,7 @@ namespace SpanShot
         private bool _startHidden;
         private bool _isCapturing;
         private bool _captureWasNormalVisible;
+        private bool _suppressNextActivation;
 
         private bool _keepInBackground = true;
         private bool _windowShadowCapture = true;
@@ -176,6 +177,11 @@ namespace SpanShot
 
             ComputeLayout();
             InitializeTrayIcon();
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return _suppressNextActivation || base.ShowWithoutActivation; }
         }
 
         protected override void SetVisibleCore(bool value)
@@ -2094,6 +2100,7 @@ namespace SpanShot
             _isRecordingHotkey = false;
 
             bool wasNormalVisible = Visible && WindowState != FormWindowState.Minimized;
+            bool wasMainFocused = wasNormalVisible && IsHandleCreated && (NativeMethods.GetForegroundWindow() == Handle);
             _captureWasNormalVisible = wasNormalVisible;
             if (wasNormalVisible)
             {
@@ -2213,9 +2220,25 @@ namespace SpanShot
                 if (wasNormalVisible)
                 {
                     Opacity = 1.0;
-                    Show();
-                    WindowState = FormWindowState.Normal;
-                    Activate();
+                    if (wasMainFocused)
+                    {
+                        Show();
+                        WindowState = FormWindowState.Normal;
+                        Activate();
+                    }
+                    else
+                    {
+                        _suppressNextActivation = true;
+                        try
+                        {
+                            Show();
+                            WindowState = FormWindowState.Normal;
+                        }
+                        finally
+                        {
+                            _suppressNextActivation = false;
+                        }
+                    }
                     Invalidate();
                 }
                 _captureWasNormalVisible = false;

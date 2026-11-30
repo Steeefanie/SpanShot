@@ -1,6 +1,9 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace SpanShot
@@ -31,7 +34,6 @@ namespace SpanShot
                 targetRect.Y - _borderThickness,
                 targetRect.Width + _borderThickness * 2,
                 targetRect.Height + _borderThickness * 2);
-            TopMost = true;
             ShowInTaskbar = false;
             DoubleBuffered = true;
             BackColor = _borderColor;
@@ -39,6 +41,26 @@ namespace SpanShot
             Region outer = new Region(new Rectangle(0, 0, Width, Height));
             outer.Exclude(new Rectangle(_borderThickness, _borderThickness, targetRect.Width, targetRect.Height));
             Region = outer;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= NativeMethods.WS_EX_NOACTIVATE | NativeMethods.WS_EX_TOPMOST | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_LAYERED | NativeMethods.WS_EX_TRANSPARENT;
+                return cp;
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == NativeMethods.WM_MOUSEACTIVATE)
+            {
+                m.Result = (IntPtr)NativeMethods.MA_NOACTIVATE;
+                return;
+            }
+            base.WndProc(ref m);
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -61,24 +83,56 @@ namespace SpanShot
 
     public sealed class ScrollCaptureSessionForm : Form
     {
+        private enum HoverZone
+        {
+            None = 0,
+            Header = 1,
+            AutoToggle = 2,
+            Cancel = 3,
+            Finish = 4
+        }
+
         private readonly Rectangle _captureRect;
         private readonly ScrollDirection _direction;
         private readonly StitchEngine _engine;
         private readonly HollowBorderOverlay _borderOverlay;
-        private readonly Timer _captureTimer;
+        private readonly System.Windows.Forms.Timer _uiTimer;
+        private readonly int _previewBoxW;
+        private readonly int _previewBoxH;
 
+        // Background capture & stitching worker state
+        private Thread _workerThread;
+        private readonly AutoResetEvent _workerWakeEvent = new AutoResetEvent(false);
+        private volatile bool _stopWorker;
+        private volatile bool _draggingPanel;
+        private volatile int _latestFrameCount;
+        private int _stitchedSinceLastPulse;
+        private int _maxLengthReachedFlag;
+        private int _uiUpdateQueued;
+        private bool _completing;
+
+        private readonly object _previewLock = new object();
+        private Bitmap _pendingPreviewBitmap;
+        private string _pendingDimensionText;
+
+        // Auto-scroll state (UI thread only)
         private bool _autoScrolling;
+        private int _uiTickCounter;
         private int _autoScrollTickCounter;
+        private int _autoScrollPulsesSent;
         private int _noMoveAutoCount;
         private bool _escWasDown;
 
         private HorizontalScrollMethod _horizMethod = HorizontalScrollMethod.PlainWheel;
         private const int AutoScrollWheelAmount = 120;
-        private const int AutoScrollTickModulo = 4;
+        private const int UiTimerIntervalMs = 30;
+        private const int AutoScrollPulseTicks = 5;    // ~150ms per auto-scroll pulse; worker captures continuously at ~40Hz in between
+        private const int TopMostCheckTicks = 25;      // ~750ms instead of hammering SetWindowPos every 50ms
+        private const int WorkerActivePeriodMs = 24;   // ~40 FPS live preview during active scrolling
+        private const int WorkerIdlePeriodMs = 30;     // ~33 Hz ultra-low-CPU idle polling (~0.15ms static check)
 
-        private bool _draggingPanel;
         private Point _dragPanelStart;
-        private Point _mousePos;
+        private HoverZone _hoverZone = HoverZone.None;
 
         private string _dimensionText = "";
         private Bitmap _latestPreviewBitmap;
@@ -111,7 +165,7 @@ namespace SpanShot
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             Size = new Size(UiTheme.S(210), UiTheme.S(250));
-            TopMost = true;
+            // Do NOT set TopMost = true: WinForms TopMost activates the window and steals focus from the capture target.
             ShowInTaskbar = false;
             BackColor = UiTheme.ToolbarBg;
             ForeColor = UiTheme.TextPrimary;
@@ -121,13 +175,37 @@ namespace SpanShot
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
 
             ComputeLayoutRects();
+            _previewBoxW = Math.Max(24, _previewCanvasRect.Width - 6);
+            _previewBoxH = Math.Max(24, _previewCanvasRect.Height - 6);
             PositionPanelNearCaptureRect();
 
             _dimensionText = string.Format("{0} × {1}", _captureRect.Width, _captureRect.Height);
             _escWasDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE) & 0x8000) != 0;
 
-            _captureTimer = new Timer { Interval = 50 };
-            _captureTimer.Tick += OnCaptureTimerTick;
+            _uiTimer = new System.Windows.Forms.Timer { Interval = UiTimerIntervalMs };
+            _uiTimer.Tick += OnUiTimerTick;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= NativeMethods.WS_EX_NOACTIVATE | NativeMethods.WS_EX_TOPMOST | NativeMethods.WS_EX_TOOLWINDOW;
+                return cp;
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == NativeMethods.WM_MOUSEACTIVATE)
+            {
+                m.Result = (IntPtr)NativeMethods.MA_NOACTIVATE;
+                return;
+            }
+            base.WndProc(ref m);
         }
 
         private void ComputeLayoutRects()
@@ -199,8 +277,201 @@ namespace SpanShot
             NativeMethods.EnsureTopMost(_borderOverlay.Handle);
             NativeMethods.EnsureTopMost(Handle);
 
-            CaptureAndProcessFrame();
-            _captureTimer.Start();
+            StartCaptureWorker();
+            _uiTimer.Start();
+        }
+
+        private void StartCaptureWorker()
+        {
+            if (_workerThread != null) return;
+            _stopWorker = false;
+            _workerThread = new Thread(CaptureWorkerLoop)
+            {
+                IsBackground = true,
+                Name = "SpanShot.ScrollCaptureWorker"
+            };
+            _workerThread.Start();
+        }
+
+        private void StopCaptureWorkerAndWait()
+        {
+            _stopWorker = true;
+            try { _workerWakeEvent.Set(); } catch { }
+            Thread t = _workerThread;
+            _workerThread = null;
+            if (t != null && t.IsAlive)
+            {
+                try { t.Join(1500); } catch { }
+            }
+        }
+
+        private void CaptureWorkerLoop()
+        {
+            Bitmap capCurr = null;
+            Bitmap capPrev = null;
+            bool hasPrevRaw = false;
+            Stopwatch frameSw = new Stopwatch();
+
+            try
+            {
+                capCurr = new Bitmap(_captureRect.Width, _captureRect.Height, PixelFormat.Format32bppArgb);
+                capPrev = new Bitmap(_captureRect.Width, _captureRect.Height, PixelFormat.Format32bppArgb);
+
+                while (!_stopWorker)
+                {
+                    if (_draggingPanel)
+                    {
+                        _workerWakeEvent.WaitOne(20);
+                        continue;
+                    }
+
+                    frameSw.Restart();
+                    bool didStitchWork = false;
+
+                    try
+                    {
+                        ScreenCapturer.CaptureRegionInto(_captureRect, capCurr);
+
+                        // Fast exact 64-bit word check (~0.15ms): skip completely unchanged frames with zero allocations
+                        if (!hasPrevRaw || !ScreenCapturer.AreBitmapsIdentical(capCurr, capPrev))
+                        {
+                            didStitchWork = true;
+                            StitchResult res = _engine.PushFrame(capCurr);
+
+                            // Swap reusable capture buffers so capPrev always holds the most recently processed raw frame
+                            Bitmap tmp = capPrev;
+                            capPrev = capCurr;
+                            capCurr = tmp;
+                            hasPrevRaw = true;
+
+                            if (res.Status == StitchStatus.FirstFrame || res.Status == StitchStatus.Stitched)
+                            {
+                                _latestFrameCount = res.FrameCount;
+                                if (res.Status == StitchStatus.Stitched)
+                                {
+                                    Interlocked.Exchange(ref _stitchedSinceLastPulse, 1);
+                                }
+
+                                int totalW = _direction == ScrollDirection.Vertical ? _engine.CrossDimension : res.TotalLength;
+                                int totalH = _direction == ScrollDirection.Vertical ? res.TotalLength : _engine.CrossDimension;
+                                string dimText = string.Format("{0} × {1}", totalW, totalH);
+
+                                Bitmap thumb = _engine.RenderPreviewThumbnail(_previewBoxW, _previewBoxH);
+                                PublishPreviewUpdate(thumb, dimText);
+                            }
+                            else if (res.Status == StitchStatus.MaxLengthReached)
+                            {
+                                Interlocked.Exchange(ref _maxLengthReachedFlag, 1);
+                                QueueUiPreviewApply();
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Swallow transient GDI/desktop-switch errors and keep worker alive
+                    }
+
+                    if (_stopWorker) break;
+
+                    int targetPeriod = didStitchWork ? WorkerActivePeriodMs : WorkerIdlePeriodMs;
+                    int elapsedMs = (int)frameSw.ElapsedMilliseconds;
+                    int remainingMs = targetPeriod - elapsedMs;
+                    if (remainingMs > 1)
+                    {
+                        _workerWakeEvent.WaitOne(remainingMs);
+                    }
+                }
+            }
+            finally
+            {
+                if (capCurr != null) capCurr.Dispose();
+                if (capPrev != null) capPrev.Dispose();
+            }
+        }
+
+        private void PublishPreviewUpdate(Bitmap thumb, string dimText)
+        {
+            lock (_previewLock)
+            {
+                if (thumb != null)
+                {
+                    if (_pendingPreviewBitmap != null)
+                    {
+                        _pendingPreviewBitmap.Dispose();
+                    }
+                    _pendingPreviewBitmap = thumb;
+                }
+                if (dimText != null)
+                {
+                    _pendingDimensionText = dimText;
+                }
+            }
+            QueueUiPreviewApply();
+        }
+
+        private void QueueUiPreviewApply()
+        {
+            if (_stopWorker || IsDisposed || !IsHandleCreated) return;
+            if (Interlocked.Exchange(ref _uiUpdateQueued, 1) == 0)
+            {
+                try
+                {
+                    BeginInvoke(new Action(ApplyPendingPreviewOnUiThread));
+                }
+                catch
+                {
+                    Interlocked.Exchange(ref _uiUpdateQueued, 0);
+                }
+            }
+        }
+
+        private void ApplyPendingPreviewOnUiThread()
+        {
+            // Clear coalescing flag BEFORE draining pending state so concurrent updates are never lost
+            Interlocked.Exchange(ref _uiUpdateQueued, 0);
+
+            Bitmap newThumb = null;
+            string newDim = null;
+            lock (_previewLock)
+            {
+                newThumb = _pendingPreviewBitmap;
+                _pendingPreviewBitmap = null;
+                newDim = _pendingDimensionText;
+                _pendingDimensionText = null;
+            }
+
+            if (IsDisposed || _completing)
+            {
+                if (newThumb != null) newThumb.Dispose();
+                return;
+            }
+
+            bool needRepaint = false;
+            if (newThumb != null)
+            {
+                Bitmap old = _latestPreviewBitmap;
+                _latestPreviewBitmap = newThumb;
+                if (old != null) old.Dispose();
+                needRepaint = true;
+            }
+            if (newDim != null && !string.Equals(_dimensionText, newDim, StringComparison.Ordinal))
+            {
+                _dimensionText = newDim;
+                needRepaint = true;
+            }
+            if (Interlocked.Exchange(ref _maxLengthReachedFlag, 0) != 0)
+            {
+                if (_autoScrolling)
+                {
+                    _autoScrolling = false;
+                }
+                needRepaint = true;
+            }
+
+            if (needRepaint)
+            {
+                Invalidate();
+            }
         }
 
         private void GetScrollTargetPoint(out int targetX, out int targetY)
@@ -218,16 +489,22 @@ namespace SpanShot
             }
         }
 
-        private void RefocusTargetWindow()
+        private void EnsureSessionWindowsTopMost()
         {
-            int tx, ty;
-            GetScrollTargetPoint(out tx, out ty);
-            NativeMethods.FocusWindowAtPoint(tx, ty);
             if (_borderOverlay != null && !_borderOverlay.IsDisposed)
             {
                 NativeMethods.EnsureTopMost(_borderOverlay.Handle);
             }
             NativeMethods.EnsureTopMost(Handle);
+        }
+
+        private HoverZone HitTestHoverZone(Point pt)
+        {
+            if (_btnAutoToggleRect.Contains(pt)) return HoverZone.AutoToggle;
+            if (_btnCancelRect.Contains(pt)) return HoverZone.Cancel;
+            if (_btnFinishRect.Contains(pt)) return HoverZone.Finish;
+            if (_headerDragRect.Contains(pt)) return HoverZone.Header;
+            return HoverZone.None;
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -263,7 +540,6 @@ namespace SpanShot
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            _mousePos = e.Location;
 
             if (_draggingPanel)
             {
@@ -271,18 +547,45 @@ namespace SpanShot
                 return;
             }
 
-            bool overClickable = _btnAutoToggleRect.Contains(e.Location) ||
-                                 _btnCancelRect.Contains(e.Location) ||
-                                 _btnFinishRect.Contains(e.Location);
+            HoverZone zone = HitTestHoverZone(e.Location);
+            if (zone != _hoverZone)
+            {
+                _hoverZone = zone;
+                bool overClickable = (zone == HoverZone.AutoToggle || zone == HoverZone.Cancel || zone == HoverZone.Finish);
+                Cursor = overClickable ? Cursors.Hand : (zone == HoverZone.Header ? Cursors.SizeAll : Cursors.Default);
+                Invalidate();
+            }
+        }
 
-            Cursor = overClickable ? Cursors.Hand : (_headerDragRect.Contains(e.Location) ? Cursors.SizeAll : Cursors.Default);
-            Invalidate();
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hoverZone != HoverZone.None)
+            {
+                _hoverZone = HoverZone.None;
+                Cursor = Cursors.Default;
+                Invalidate();
+            }
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
-            _draggingPanel = false;
+            if (_draggingPanel)
+            {
+                _draggingPanel = false;
+                try { _workerWakeEvent.Set(); } catch { }
+            }
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (_draggingPanel)
+            {
+                _draggingPanel = false;
+                try { _workerWakeEvent.Set(); } catch { }
+            }
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -298,7 +601,9 @@ namespace SpanShot
         {
             _autoScrolling = !_autoScrolling;
             _autoScrollTickCounter = 0;
+            _autoScrollPulsesSent = 0;
             _noMoveAutoCount = 0;
+            Interlocked.Exchange(ref _stitchedSinceLastPulse, 0);
             if (_autoScrolling)
             {
                 int tx, ty;
@@ -308,18 +613,25 @@ namespace SpanShot
                 {
                     NativeMethods.SetCursorPos(tx, ty);
                 }
-                RefocusTargetWindow();
+                EnsureSessionWindowsTopMost();
+                try { _workerWakeEvent.Set(); } catch { }
             }
             Invalidate();
         }
 
-        private void OnCaptureTimerTick(object sender, EventArgs e)
+        private void OnUiTimerTick(object sender, EventArgs e)
         {
-            if (_borderOverlay != null && !_borderOverlay.IsDisposed)
+            if (_completing) return;
+
+            _uiTickCounter++;
+            if (_uiTickCounter % TopMostCheckTicks == 0)
             {
-                NativeMethods.EnsureTopMost(_borderOverlay.Handle);
+                if (_borderOverlay != null && !_borderOverlay.IsDisposed)
+                {
+                    NativeMethods.EnsureTopMost(_borderOverlay.Handle);
+                }
+                NativeMethods.EnsureTopMost(Handle);
             }
-            NativeMethods.EnsureTopMost(Handle);
 
             bool escDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE) & 0x8000) != 0;
             if (escDown && !_escWasDown)
@@ -330,7 +642,7 @@ namespace SpanShot
                     ToggleAutoScroll();
                     return;
                 }
-                else if (_engine.FrameCount > 1)
+                else if (_latestFrameCount > 1)
                 {
                     CompleteWithAction(ScrollSessionExitAction.OpenEditor);
                     return;
@@ -343,69 +655,20 @@ namespace SpanShot
             }
             _escWasDown = escDown;
 
-            if (_autoScrolling)
+            if (_autoScrolling && !_draggingPanel)
             {
                 _autoScrollTickCounter++;
-                if (_autoScrollTickCounter % AutoScrollTickModulo == 1)
+                if (_autoScrollTickCounter % AutoScrollPulseTicks == 1)
                 {
-                    int targetX, targetY;
-                    GetScrollTargetPoint(out targetX, out targetY);
-                    Point curPos = Cursor.Position;
-                    bool cursorInsideTarget = _captureRect.Contains(curPos) && !Bounds.Contains(curPos);
-                    int scrollX = cursorInsideTarget ? curPos.X : targetX;
-                    int scrollY = cursorInsideTarget ? curPos.Y : targetY;
-
-                    if (!_draggingPanel)
+                    // Evaluate whether the previous pulse produced any stitched movement
+                    if (_autoScrollPulsesSent > 0)
                     {
-                        if (_direction == ScrollDirection.Vertical)
+                        bool movedSinceLast = Interlocked.Exchange(ref _stitchedSinceLastPulse, 0) != 0;
+                        if (movedSinceLast)
                         {
-                            NativeMethods.SendVerticalWheel(scrollX, scrollY, -AutoScrollWheelAmount, cursorInsideTarget);
+                            _noMoveAutoCount = 0;
                         }
                         else
-                        {
-                            NativeMethods.SendHorizontalScroll(scrollX, scrollY, AutoScrollWheelAmount, _horizMethod, cursorInsideTarget);
-                        }
-                    }
-                    return;
-                }
-                if (_autoScrollTickCounter % AutoScrollTickModulo != 0)
-                {
-                    return;
-                }
-            }
-
-            if (!_draggingPanel)
-            {
-                CaptureAndProcessFrame();
-            }
-        }
-
-        private void CaptureAndProcessFrame()
-        {
-            try
-            {
-                using (Bitmap frame = ScreenCapturer.CaptureRegion(_captureRect))
-                {
-                    StitchResult res = _engine.PushFrame(frame);
-
-                    if (res.Status == StitchStatus.FirstFrame || res.Status == StitchStatus.Stitched)
-                    {
-                        _noMoveAutoCount = 0;
-                        int totalW = _direction == ScrollDirection.Vertical ? _engine.CrossDimension : res.TotalLength;
-                        int totalH = _direction == ScrollDirection.Vertical ? res.TotalLength : _engine.CrossDimension;
-
-                        _dimensionText = string.Format("{0} × {1}", totalW, totalH);
-                        UpdateLivePreview();
-                        Invalidate();
-                    }
-                    else if (res.Status == StitchStatus.MaxLengthReached)
-                    {
-                        if (_autoScrolling) ToggleAutoScroll();
-                        Invalidate();
-                    }
-                    else if (res.Status == StitchStatus.NoMovement || res.Status == StitchStatus.LowConfidence)
-                    {
-                        if (_autoScrolling)
                         {
                             _noMoveAutoCount++;
                             if (_direction == ScrollDirection.Horizontal)
@@ -418,40 +681,64 @@ namespace SpanShot
                                 {
                                     _autoScrolling = false;
                                     Invalidate();
+                                    return;
                                 }
                             }
                             else if (_noMoveAutoCount >= 8)
                             {
                                 _autoScrolling = false;
                                 Invalidate();
+                                return;
                             }
                         }
                     }
-                }
-            }
-            catch { }
-        }
 
-        private void UpdateLivePreview()
-        {
-            Bitmap thumb = _engine.RenderPreviewThumbnail(_previewCanvasRect.Width - 6, _previewCanvasRect.Height - 6);
-            if (thumb != null)
-            {
-                Bitmap old = _latestPreviewBitmap;
-                _latestPreviewBitmap = thumb;
-                if (old != null) old.Dispose();
+                    int targetX, targetY;
+                    GetScrollTargetPoint(out targetX, out targetY);
+                    Point curPos = Cursor.Position;
+                    bool cursorInsideTarget = _captureRect.Contains(curPos) && !Bounds.Contains(curPos);
+                    int scrollX = cursorInsideTarget ? curPos.X : targetX;
+                    int scrollY = cursorInsideTarget ? curPos.Y : targetY;
+
+                    if (_direction == ScrollDirection.Vertical)
+                    {
+                        NativeMethods.SendVerticalWheel(scrollX, scrollY, -AutoScrollWheelAmount, cursorInsideTarget);
+                    }
+                    else
+                    {
+                        NativeMethods.SendHorizontalScroll(scrollX, scrollY, AutoScrollWheelAmount, _horizMethod, cursorInsideTarget);
+                    }
+
+                    _autoScrollPulsesSent++;
+                    try { _workerWakeEvent.Set(); } catch { }
+                }
             }
         }
 
         private void CompleteWithAction(ScrollSessionExitAction action)
         {
-            _captureTimer.Stop();
+            if (_completing) return;
+            _completing = true;
+
+            _uiTimer.Stop();
+            StopCaptureWorkerAndWait();
             _borderOverlay.Hide();
             ExitAction = action;
             if (action != ScrollSessionExitAction.Cancelled)
             {
+                if (_engine.FrameCount == 0)
+                {
+                    try
+                    {
+                        using (Bitmap fallback = ScreenCapturer.CaptureRegion(_captureRect))
+                        {
+                            _engine.PushFrame(fallback);
+                        }
+                    }
+                    catch { }
+                }
                 FinalStitchedBitmap = _engine.RenderStitchedBitmap();
-                DialogResult = DialogResult.OK;
+                DialogResult = FinalStitchedBitmap != null ? DialogResult.OK : DialogResult.Cancel;
             }
             else
             {
@@ -459,6 +746,13 @@ namespace SpanShot
                 DialogResult = DialogResult.Cancel;
             }
             Close();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            _uiTimer.Stop();
+            StopCaptureWorkerAndWait();
+            base.OnFormClosing(e);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -505,27 +799,37 @@ namespace SpanShot
             UiTheme.DrawPillButton(g, _btnAutoToggleRect,
                 _autoScrolling ? L10n.BtnPauseScroll : L10n.BtnAutoScroll,
                 _autoScrolling ? UiTheme.AccentOrange : UiTheme.BgPill,
-                _btnAutoToggleRect.Contains(_mousePos), false, 3, _btnFont,
+                _hoverZone == HoverZone.AutoToggle, false, 3, _btnFont,
                 _autoScrolling ? Color.Black : UiTheme.TextPrimary);
 
-            if (_btnCancelRect.Contains(_mousePos))
+            if (_hoverZone == HoverZone.Cancel)
             {
                 using (SolidBrush b = new SolidBrush(UiTheme.ToolbarHover))
                 {
                     UiTheme.FillRoundedRect(g, b, _btnCancelRect, UiTheme.S(3));
                 }
             }
-            UiTheme.DrawIconClose(g, _btnCancelRect, _btnCancelRect.Contains(_mousePos) ? UiTheme.AccentRed : UiTheme.TextSecondary);
+            UiTheme.DrawIconClose(g, _btnCancelRect, _hoverZone == HoverZone.Cancel ? UiTheme.AccentRed : UiTheme.TextSecondary);
 
             UiTheme.DrawPillButton(g, _btnFinishRect, L10n.BtnDone,
-                UiTheme.WeChatGreen, _btnFinishRect.Contains(_mousePos), false, 3, _btnFont, Color.White);
+                UiTheme.WeChatGreen, _hoverZone == HoverZone.Finish, false, 3, _btnFont, Color.White);
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                if (_captureTimer != null) _captureTimer.Dispose();
+                if (_uiTimer != null) _uiTimer.Dispose();
+                StopCaptureWorkerAndWait();
+                lock (_previewLock)
+                {
+                    if (_pendingPreviewBitmap != null)
+                    {
+                        _pendingPreviewBitmap.Dispose();
+                        _pendingPreviewBitmap = null;
+                    }
+                }
+                if (_workerWakeEvent != null) _workerWakeEvent.Dispose();
                 if (_borderOverlay != null) _borderOverlay.Dispose();
                 if (_engine != null) _engine.Dispose();
                 if (_latestPreviewBitmap != null) _latestPreviewBitmap.Dispose();

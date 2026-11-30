@@ -25,12 +25,17 @@ namespace SpanShot
         public const int NULLREGION = 1;
 
         public const int WM_SETTINGCHANGE = 0x001A;
+        public const int WM_MOUSEACTIVATE = 0x0021;
+        public const int MA_NOACTIVATE = 3;
+        public const int WM_KEYDOWN = 0x0100;
+        public const int WM_SYSKEYDOWN = 0x0104;
         public const int WM_SYSCOMMAND = 0x0112;
         public const int SC_MINIMIZE = 0xF020;
         public const int WM_HOTKEY = 0x0312;
         public const uint WM_MOUSEWHEEL = 0x020A;
         public const uint WM_MOUSEHWHEEL = 0x020E;
         public const int MK_SHIFT = 0x0004;
+        public const int WH_KEYBOARD_LL = 13;
 
         public const uint MOD_ALT = 0x0001;
         public const uint MOD_CONTROL = 0x0002;
@@ -62,10 +67,14 @@ namespace SpanShot
 
         public const uint KEYEVENTF_KEYUP = 0x0002;
         public const ushort VK_SHIFT = 0x10;
+        public const ushort VK_CONTROL = 0x11;
+        public const ushort VK_MENU = 0x12;
         public const ushort VK_ESCAPE = 0x1B;
         public const ushort VK_SPACE = 0x20;
         public const ushort VK_RIGHT = 0x27;
         public const ushort VK_DOWN = 0x28;
+        public const ushort VK_LWIN = 0x5B;
+        public const ushort VK_RWIN = 0x5C;
 
         public const int SRCCOPY = 0x00CC0020;
 
@@ -261,6 +270,23 @@ namespace SpanShot
 
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        public static extern IntPtr GetModuleHandle(string lpModuleName);
 
         [DllImport("user32.dll")]
         public static extern short GetAsyncKeyState(int vKey);

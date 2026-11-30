@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace SpanShot
@@ -89,6 +90,12 @@ namespace SpanShot
         private Font _badgeFont;
         private Font _tooltipFont;
 
+        // Low-level keyboard hook so RegionSelectorForm handles shortcuts without stealing foreground focus
+        private IntPtr _kbHookHandle = IntPtr.Zero;
+        private NativeMethods.LowLevelKeyboardProc _kbHookProc;
+        private Timer _escFallbackTimer;
+        private bool _escFallbackWasDown;
+
         public Rectangle SelectedPhysicalRect
         {
             get
@@ -146,29 +153,161 @@ namespace SpanShot
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             Bounds = _virtualBounds;
-            TopMost = true;
+            // Do NOT set TopMost = true here: WinForms TopMost activates the form even with WS_EX_NOACTIVATE.
+            // WS_EX_TOPMOST | WS_EX_NOACTIVATE in CreateParams + EnsureTopMost(SWP_NOACTIVATE) keeps focus untouched.
             DoubleBuffered = true;
             ShowInTaskbar = false;
             KeyPreview = true;
             Cursor = Cursors.Cross;
 
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+
+            _escFallbackWasDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE) & 0x8000) != 0;
+            _escFallbackTimer = new Timer { Interval = 45 };
+            _escFallbackTimer.Tick += OnEscFallbackTick;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= NativeMethods.WS_EX_NOACTIVATE | NativeMethods.WS_EX_TOPMOST | NativeMethods.WS_EX_TOOLWINDOW;
+                return cp;
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == NativeMethods.WM_MOUSEACTIVATE)
+            {
+                m.Result = (IntPtr)NativeMethods.MA_NOACTIVATE;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        private void InstallKeyboardHook()
+        {
+            if (_kbHookHandle != IntPtr.Zero) return;
+            _kbHookProc = OnLowLevelKeyboardProc;
+            IntPtr hMod = NativeMethods.GetModuleHandle(null);
+            _kbHookHandle = NativeMethods.SetWindowsHookEx(NativeMethods.WH_KEYBOARD_LL, _kbHookProc, hMod, 0);
+        }
+
+        private void UninstallKeyboardHook()
+        {
+            if (_kbHookHandle != IntPtr.Zero)
+            {
+                NativeMethods.UnhookWindowsHookEx(_kbHookHandle);
+                _kbHookHandle = IntPtr.Zero;
+            }
+            _kbHookProc = null;
+        }
+
+        private static bool IsModifierOrSystemPassThroughKey(int vk)
+        {
+            // Pure modifier / lock keys
+            if (vk == 0x10 || vk == 0x11 || vk == 0x12 ||
+                vk == 0x14 || vk == 0x90 || vk == 0x91 ||
+                vk == 0x5B || vk == 0x5C ||
+                (vk >= 0xA0 && vk <= 0xA5))
+            {
+                return true;
+            }
+            // PrintScreen and browser/media/volume hardware keys
+            if (vk == 0x2C || (vk >= 0xA6 && vk <= 0xB7))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private IntPtr OnLowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && !IsDisposed && Visible)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == NativeMethods.WM_KEYDOWN || msg == NativeMethods.WM_SYSKEYDOWN)
+                {
+                    int vk = Marshal.ReadInt32(lParam);
+                    if (!IsModifierOrSystemPassThroughKey(vk))
+                    {
+                        bool alt = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU) & 0x8000) != 0;
+                        bool win = ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_LWIN) & 0x8000) != 0) ||
+                                   ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_RWIN) & 0x8000) != 0);
+                        if (!alt && !win)
+                        {
+                            bool ctrl = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_CONTROL) & 0x8000) != 0;
+                            bool shift = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
+                            Keys keyCode = (Keys)vk;
+                            if (keyCode == Keys.Escape)
+                            {
+                                _escFallbackWasDown = true;
+                            }
+                            try
+                            {
+                                BeginInvoke(new Action(() =>
+                                {
+                                    if (!IsDisposed && Visible)
+                                    {
+                                        HandleSelectorKeyDown(keyCode, ctrl, shift);
+                                    }
+                                }));
+                            }
+                            catch { }
+                            return (IntPtr)1;
+                        }
+                    }
+                }
+            }
+            return NativeMethods.CallNextHookEx(_kbHookHandle, nCode, wParam, lParam);
+        }
+
+        private void OnEscFallbackTick(object sender, EventArgs e)
+        {
+            if (IsDisposed || !Visible) return;
+            bool down = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE) & 0x8000) != 0;
+            if (down && !_escFallbackWasDown)
+            {
+                _escFallbackWasDown = true;
+                HandleSelectorKeyDown(Keys.Escape, false, false);
+            }
+            else if (!down)
+            {
+                _escFallbackWasDown = false;
+            }
         }
 
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
             NativeMethods.EnsureTopMost(Handle);
-            Activate();
+            InstallKeyboardHook();
+            if (_escFallbackTimer != null) _escFallbackTimer.Start();
             _mousePos = PointToClient(Cursor.Position);
             UpdateHoveredWindow(_mousePos);
             Invalidate();
         }
 
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (_escFallbackTimer != null) _escFallbackTimer.Stop();
+            UninstallKeyboardHook();
+            base.OnFormClosing(e);
+        }
+
         protected override void OnKeyDown(KeyEventArgs e)
         {
             base.OnKeyDown(e);
-            if (e.KeyCode == Keys.Escape)
+            HandleSelectorKeyDown(e.KeyCode, e.Control, e.Shift);
+        }
+
+        private void HandleSelectorKeyDown(Keys keyCode, bool control, bool shift)
+        {
+            if (keyCode == Keys.Escape)
             {
                 if (_hasSelection)
                 {
@@ -192,7 +331,7 @@ namespace SpanShot
 
             if (_hasSelection && _selectionRect.Width >= 20 && _selectionRect.Height >= 20)
             {
-                if (e.Control && e.KeyCode == Keys.Z)
+                if (control && keyCode == Keys.Z)
                 {
                     if (_annotations.Count > 0)
                     {
@@ -200,34 +339,34 @@ namespace SpanShot
                         Invalidate();
                     }
                 }
-                else if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space || (e.Control && e.KeyCode == Keys.C))
+                else if (keyCode == Keys.Enter || keyCode == Keys.Space || (control && keyCode == Keys.C))
                 {
                     FinishNormalWithAction(CaptureActionMode.NormalCopyCompleted);
                 }
-                else if (e.KeyCode == Keys.V)
+                else if (!control && keyCode == Keys.V)
                 {
                     ConfirmScrollAction(CaptureActionMode.VerticalScroll);
                 }
-                else if (e.KeyCode == Keys.H)
+                else if (!control && keyCode == Keys.H)
                 {
                     ConfirmScrollAction(CaptureActionMode.HorizontalScroll);
                 }
-                else if (e.KeyCode == Keys.P)
+                else if (!control && keyCode == Keys.P)
                 {
                     FinishNormalWithAction(CaptureActionMode.NormalPinCompleted);
                 }
-                else if (e.Control && e.KeyCode == Keys.S)
+                else if (control && keyCode == Keys.S)
                 {
                     FinishNormalWithAction(CaptureActionMode.NormalSaveCompleted);
                 }
                 else if (_activeTool == InlineAnnotateTool.None &&
-                         (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down || e.KeyCode == Keys.Left || e.KeyCode == Keys.Right))
+                         (keyCode == Keys.Up || keyCode == Keys.Down || keyCode == Keys.Left || keyCode == Keys.Right))
                 {
                     // Manual nudge/resize cancels window-shadow lock and switches to sharp rectangular selection
                     ClearSelectedWindow();
-                    int dx = e.KeyCode == Keys.Left ? -1 : (e.KeyCode == Keys.Right ? 1 : 0);
-                    int dy = e.KeyCode == Keys.Up ? -1 : (e.KeyCode == Keys.Down ? 1 : 0);
-                    if (e.Shift)
+                    int dx = keyCode == Keys.Left ? -1 : (keyCode == Keys.Right ? 1 : 0);
+                    int dy = keyCode == Keys.Up ? -1 : (keyCode == Keys.Down ? 1 : 0);
+                    if (shift)
                     {
                         _selectionRect.Width = Math.Max(24, Math.Min(Width - _selectionRect.X, _selectionRect.Width + dx));
                         _selectionRect.Height = Math.Max(24, Math.Min(Height - _selectionRect.Y, _selectionRect.Height + dy));
@@ -1284,6 +1423,8 @@ namespace SpanShot
         {
             if (disposing)
             {
+                UninstallKeyboardHook();
+                if (_escFallbackTimer != null) _escFallbackTimer.Dispose();
                 if (_desktopSnapshot != null) _desktopSnapshot.Dispose();
                 if (_selectedWindowBitmap != null) _selectedWindowBitmap.Dispose();
                 if (_toolbarFont != null) _toolbarFont.Dispose();
