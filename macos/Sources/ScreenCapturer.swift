@@ -531,14 +531,13 @@ public enum ScreenCapturer {
         return getVisibleWindows().map { $0.boundsTopDown }
     }
 
-    /// Captures a window (plus any attached same-app child sheets/popups above it) using macOS WindowServer's
-    /// native `⌘⇧5` window framing (`.null` bounds + `.bestResolution`), preserving the window's exact native
-    /// anti-aliased rounded corners and genuine system drop shadow with zero wallpaper bleed.
-    public static func captureNativeWindowWithSystemShadow(
+    /// Captures a window (plus any attached same-app child sheets/popups above it) as a raw WindowServer `CGImage`
+    /// using macOS's native `⌘⇧5` framing (`.null` bounds + `.bestResolution`), preserving the window's exact current
+    /// focused/unfocused chrome, anti-aliased rounded corners, and native system drop shadow.
+    public static func captureNativeWindowCGImage(
         windowInfo: DetectedWindowInfo,
-        allDetectedWindows: [DetectedWindowInfo],
-        scale: CGFloat
-    ) -> RawBitmap? {
+        allDetectedWindows: [DetectedWindowInfo]
+    ) -> CGImage? {
         guard windowInfo.windowID != 0 else { return nil }
 
         // Collect any frontmost child windows/dialogs belonging to the same process that overlap this window
@@ -569,6 +568,22 @@ public enum ScreenCapturer {
         }
 
         if let cgImg = cgImg, cgImg.width > 0 && cgImg.height > 0 {
+            return cgImg
+        }
+        return nil
+    }
+
+    /// Captures a window (plus any attached same-app child sheets/popups above it) using macOS WindowServer's
+    /// native `⌘⇧5` window framing (`.null` bounds + `.bestResolution`), preserving the window's exact native
+    /// anti-aliased rounded corners and genuine system drop shadow with zero wallpaper bleed.
+    public static func captureNativeWindowWithSystemShadow(
+        windowInfo: DetectedWindowInfo,
+        allDetectedWindows: [DetectedWindowInfo],
+        scale: CGFloat
+    ) -> RawBitmap? {
+        guard windowInfo.windowID != 0 else { return nil }
+
+        if let cgImg = captureNativeWindowCGImage(windowInfo: windowInfo, allDetectedWindows: allDetectedWindows) {
             return RawBitmap(cgImage: cgImg, scaleFactor: scale)
         }
 

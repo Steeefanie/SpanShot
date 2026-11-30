@@ -53,6 +53,7 @@ public final class RegionSelectorForm: NSPanel {
     fileprivate let presetMode: CaptureActionMode
     fileprivate let windowShadowCapture: Bool
     fileprivate let detectedWindows: [DetectedWindowInfo]
+    fileprivate var preCapturedNativeWindows: [CGWindowID: CGImage] = [:]
 
     fileprivate var dragStart: NSPoint = .zero
     fileprivate var selectionRect: NSRect = .zero
@@ -102,7 +103,7 @@ public final class RegionSelectorForm: NSPanel {
         weak var ownerSelector: RegionSelectorForm?
 
         override var canBecomeKey: Bool { true }
-        override var canBecomeMain: Bool { true }
+        override var canBecomeMain: Bool { false }
 
         override func cancelOperation(_ sender: Any?) {
             ownerSelector?.handleEscapeAction()
@@ -136,13 +137,33 @@ public final class RegionSelectorForm: NSPanel {
         self.backingScaleX = CGFloat(self.desktopSnapshot.width) / max(1.0, self.virtualBoundsTopDown.width)
         self.backingScaleY = CGFloat(self.desktopSnapshot.height) / max(1.0, self.virtualBoundsTopDown.height)
 
+        // Pre-capture the currently frontmost external app's visible window(s) BEFORE the selector panel
+        // becomes key, so focused windows keep their exact active chrome/traffic lights/shadow in window capture,
+        // while unfocused windows stay unfocused.
+        var preCaptured: [CGWindowID: CGImage] = [:]
+        if windowShadowCapture && !self.captureWasBlockedByPermission {
+            let myPID = ProcessInfo.processInfo.processIdentifier
+            if let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier, frontPID != myPID {
+                for win in self.detectedWindows where win.ownerPID == frontPID {
+                    if let cg = ScreenCapturer.captureNativeWindowCGImage(
+                        windowInfo: win,
+                        allDetectedWindows: self.detectedWindows
+                    ) {
+                        preCaptured[win.windowID] = cg
+                    }
+                    if preCaptured.count >= 6 { break }
+                }
+            }
+        }
+        self.preCapturedNativeWindows = preCaptured
+
         let allScreens = NSScreen.screens
         let primaryCocoaFrame = allScreens.first?.frame ?? ScreenCapturer.topDownToCocoa(self.virtualBoundsTopDown)
         let primaryTopDown = ScreenCapturer.cocoaToTopDown(primaryCocoaFrame).integral
 
         super.init(
             contentRect: primaryCocoaFrame,
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -171,7 +192,7 @@ public final class RegionSelectorForm: NSPanel {
                 let scrTopDown = ScreenCapturer.cocoaToTopDown(scrCocoa).integral
                 let panel = CompanionSelectorPanel(
                     contentRect: scrCocoa,
-                    styleMask: [.borderless],
+                    styleMask: [.borderless, .nonactivatingPanel],
                     backing: .buffered,
                     defer: false
                 )
@@ -197,7 +218,7 @@ public final class RegionSelectorForm: NSPanel {
     }
 
     override public var canBecomeKey: Bool { true }
-    override public var canBecomeMain: Bool { true }
+    override public var canBecomeMain: Bool { false }
 
     /// Intercept NSPanel's built-in Escape cancelOperation so it never closes without calling onComplete!
     override public func cancelOperation(_ sender: Any?) {
@@ -221,24 +242,26 @@ public final class RegionSelectorForm: NSPanel {
 
     public func beginSelection(completion: @escaping (RegionSelectorForm) -> Void) {
         self.onComplete = completion
-        NSApp.activate(ignoringOtherApps: true)
+        // Show non-activating overlay panels without calling NSApp.activate so the user's
+        // currently focused app & window focus state remain completely preserved.
+        self.orderFrontRegardless()
         for panel in companionPanels {
             panel.orderFrontRegardless()
         }
-        self.makeKeyAndOrderFront(nil)
-        self.makeFirstResponder(self.contentView)
 
         let curTopDown = ScreenCapturer.mouseLocationTopDown()
         mousePos = NSPoint(
             x: curTopDown.x - virtualBoundsTopDown.origin.x,
             y: curTopDown.y - virtualBoundsTopDown.origin.y
         )
-        // If the mouse cursor starts on a secondary display, focus its companion panel
+        // Make only the panel under the cursor key (without activating SpanShot) so keyboard shortcuts work cleanly
         let curCocoa = NSEvent.mouseLocation
-        for panel in companionPanels where panel.frame.contains(curCocoa) {
-            panel.makeKeyAndOrderFront(nil)
-            panel.makeFirstResponder(panel.contentView)
-            break
+        if let activeCompanion = companionPanels.first(where: { $0.frame.contains(curCocoa) }) {
+            activeCompanion.makeKey()
+            activeCompanion.makeFirstResponder(activeCompanion.contentView)
+        } else {
+            self.makeKey()
+            self.makeFirstResponder(self.contentView)
         }
 
         let hovered = findHoveredWindow(localPt: mousePos)
@@ -376,34 +399,47 @@ public final class RegionSelectorForm: NSPanel {
         let ph = max(1, Int((selectionRect.height * backingScaleY).rounded()))
 
         // When capturing a detected window with "Window Capture (Keep corners & shadow)" enabled,
-        // use macOS WindowServer's native ⌘⇧5 window capture (.optionIncludingWindow + .null framing bounds)
-        // so the window's true native rounded corners and genuine system shadow are preserved without edge artifacts.
+        // prefer the pre-captured native WindowServer snapshot taken before the selector took key focus
+        // (preserving exact focused/unfocused chrome & shadow), falling back to live capture for unfocused windows.
         if isWindowShadowSelectionActive,
-           let winInfo = selectedWindowInfo,
-           let nativeWinBmp = ScreenCapturer.captureNativeWindowWithSystemShadow(
-               windowInfo: winInfo,
-               allDetectedWindows: detectedWindows,
-               scale: desktopSnapshot.scaleFactor
-           ) {
-            if !annotations.isEmpty {
-                let scale = max(1.0, nativeWinBmp.scaleFactor)
-                let totalLogicalW = CGFloat(nativeWinBmp.width) / scale
-                let totalLogicalH = CGFloat(nativeWinBmp.height) / scale
-                let padLeftPt = max(0, (totalLogicalW - selectionRect.width) * 0.5)
-                let padTopPt = max(0, (totalLogicalH - selectionRect.height) * 0.36)
-
-                nativeWinBmp.withTopDownCGContext { ctx in
-                    let prev = NSGraphicsContext.current
-                    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
-                    ctx.scaleBy(x: backingScaleX, y: backingScaleY)
-                    ctx.translateBy(x: padLeftPt - selectionRect.origin.x, y: padTopPt - selectionRect.origin.y)
-                    for item in annotations {
-                        SelectorCanvasView.drawSingleAnnotation(item)
-                    }
-                    NSGraphicsContext.current = prev
-                }
+           let winInfo = selectedWindowInfo {
+            let winScale = max(
+                1.0,
+                ScreenCapturer.screenContaining(topDownRect: winInfo.boundsTopDown)?.backingScaleFactor
+                    ?? desktopSnapshot.scaleFactor
+            )
+            let nativeWinBmp: RawBitmap?
+            if let preCG = preCapturedNativeWindows[winInfo.windowID] {
+                nativeWinBmp = RawBitmap(cgImage: preCG, scaleFactor: winScale)
+            } else {
+                nativeWinBmp = ScreenCapturer.captureNativeWindowWithSystemShadow(
+                    windowInfo: winInfo,
+                    allDetectedWindows: detectedWindows,
+                    scale: winScale
+                )
             }
-            return nativeWinBmp
+
+            if let nativeWinBmp = nativeWinBmp {
+                if !annotations.isEmpty {
+                    let scale = max(1.0, nativeWinBmp.scaleFactor)
+                    let totalLogicalW = CGFloat(nativeWinBmp.width) / scale
+                    let totalLogicalH = CGFloat(nativeWinBmp.height) / scale
+                    let padLeftPt = max(0, (totalLogicalW - selectionRect.width) * 0.5)
+                    let padTopPt = max(0, (totalLogicalH - selectionRect.height) * 0.36)
+
+                    nativeWinBmp.withTopDownCGContext { ctx in
+                        let prev = NSGraphicsContext.current
+                        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+                        ctx.scaleBy(x: scale, y: scale)
+                        ctx.translateBy(x: padLeftPt - selectionRect.origin.x, y: padTopPt - selectionRect.origin.y)
+                        for item in annotations {
+                            SelectorCanvasView.drawSingleAnnotation(item)
+                        }
+                        NSGraphicsContext.current = prev
+                    }
+                }
+                return nativeWinBmp
+            }
         }
 
         let bmp = desktopSnapshot.clone(x: px, y: py, width: pw, height: ph)
@@ -654,6 +690,7 @@ public final class RegionSelectorForm: NSPanel {
 
         override var isFlipped: Bool { true }
         override var acceptsFirstResponder: Bool { true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         private func virtualPoint(from event: NSEvent) -> NSPoint {
             let localPt = convert(event.locationInWindow, from: nil)

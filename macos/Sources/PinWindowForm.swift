@@ -19,6 +19,7 @@ public final class PinWindowForm: NSPanel {
 
         override var isFlipped: Bool { true }
         override var acceptsFirstResponder: Bool { true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func draw(_ dirtyRect: NSRect) {
             guard let owner = owner else { return }
@@ -178,10 +179,11 @@ public final class PinWindowForm: NSPanel {
     }
 
     override public var canBecomeKey: Bool { true }
+    override public var canBecomeMain: Bool { false }
 
     public func showPin() {
         PinWindowForm.activePins.append(self)
-        self.makeKeyAndOrderFront(nil)
+        self.orderFrontRegardless()
     }
 
     fileprivate func updateScaledSize() {

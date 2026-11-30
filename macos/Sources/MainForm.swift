@@ -1573,7 +1573,13 @@ public final class MainForm: NSWindow, NSWindowDelegate {
         isRecordingHotkey = false
         isLanguageMenuOpen = false
 
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let previousExternalApp: NSRunningApplication? =
+            (frontApp != nil && frontApp!.processIdentifier != myPID) ? frontApp : nil
+
         let wasVisible = self.isVisible
+        let wasMainFocused = wasVisible && NSApp.isActive && self.isKeyWindow
         captureWasNormalVisible = wasVisible
         if wasVisible {
             self.orderOut(nil)
@@ -1581,14 +1587,36 @@ public final class MainForm: NSWindow, NSWindowDelegate {
 
         let delay: TimeInterval = wasVisible ? 0.10 : 0.02
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.presentRegionSelector(wasMainVisible: wasVisible, preset: preset)
+            self?.presentRegionSelector(
+                wasMainVisible: wasVisible,
+                wasMainFocused: wasMainFocused,
+                previousExternalApp: previousExternalApp,
+                preset: preset
+            )
         }
     }
 
-    private func presentRegionSelector(wasMainVisible: Bool, preset: CaptureActionMode) {
+    private func restoreExternalFocusIfNeeded(_ previousExternalApp: NSRunningApplication?) {
+        guard let prevApp = previousExternalApp, !prevApp.isTerminated else { return }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != prevApp.processIdentifier {
+            prevApp.activate(options: [])
+        }
+    }
+
+    private func presentRegionSelector(
+        wasMainVisible: Bool,
+        wasMainFocused: Bool,
+        previousExternalApp: NSRunningApplication?,
+        preset: CaptureActionMode
+    ) {
         let selector = RegionSelectorForm(presetMode: preset, windowShadowCapture: windowShadowCapture)
         if selector.captureWasBlockedByPermission {
-            self.restoreMainIfNeeded(wasMainVisible)
+            self.restoreMainIfNeeded(
+                wasMainVisible,
+                wasMainFocused: wasMainFocused,
+                previousExternalApp: previousExternalApp,
+                restoreExternalFocus: true
+            )
             self.notifyFeedback(L10n.permissionDeniedSettingsNotice, color: UiTheme.accentRed)
             ScreenCapturer.openScreenCaptureSettings()
             return
@@ -1604,11 +1632,17 @@ public final class MainForm: NSWindow, NSWindowDelegate {
             let annotatedBmp = sel.annotatedRegionBitmap
 
             if chosen == .none {
-                self.restoreMainIfNeeded(wasMainVisible)
+                self.restoreMainIfNeeded(
+                    wasMainVisible,
+                    wasMainFocused: wasMainFocused,
+                    previousExternalApp: previousExternalApp,
+                    restoreExternalFocus: true
+                )
                 return
             }
 
             if chosen == .normalCopyCompleted {
+                let openedEditor = !self.quickCopyOnly && annotatedBmp != nil
                 if let bmp = annotatedBmp {
                     if self.quickCopyOnly {
                         self.copyAndOptionalAutoSave(bmp, tag: "Shot")
@@ -1616,7 +1650,12 @@ public final class MainForm: NSWindow, NSWindowDelegate {
                         self.openPreviewAndOptionalAutoSave(bmp, titleTag: L10n.titleNormalShot, fileTag: "Shot")
                     }
                 }
-                self.restoreMainIfNeeded(wasMainVisible)
+                self.restoreMainIfNeeded(
+                    wasMainVisible,
+                    wasMainFocused: wasMainFocused,
+                    previousExternalApp: previousExternalApp,
+                    restoreExternalFocus: !openedEditor
+                )
                 return
             }
 
@@ -1626,7 +1665,12 @@ public final class MainForm: NSWindow, NSWindowDelegate {
                     let pin = PinWindowForm(sourceBitmap: bmp, initialTopDownLocation: selectedRect.origin)
                     pin.showPin()
                 }
-                self.restoreMainIfNeeded(wasMainVisible)
+                self.restoreMainIfNeeded(
+                    wasMainVisible,
+                    wasMainFocused: wasMainFocused,
+                    previousExternalApp: previousExternalApp,
+                    restoreExternalFocus: true
+                )
                 return
             }
 
@@ -1634,13 +1678,21 @@ public final class MainForm: NSWindow, NSWindowDelegate {
                 if let bmp = annotatedBmp {
                     self.saveBitmapDialog(bmp, tag: "Shot")
                 }
-                self.restoreMainIfNeeded(wasMainVisible)
+                self.restoreMainIfNeeded(
+                    wasMainVisible,
+                    wasMainFocused: wasMainFocused,
+                    previousExternalApp: previousExternalApp,
+                    restoreExternalFocus: false
+                )
                 return
             }
 
             let dir: ScrollDirection = (chosen == .verticalScroll) ? .vertical : .horizontal
             let scrollTag = (dir == .vertical) ? "Vertical" : "Horizontal"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            // Preserve the exact pre-capture focused app (never focus an unfocused target window)
+            self.restoreExternalFocusIfNeeded(previousExternalApp)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
                 guard let self = self else { return }
                 let session = ScrollCaptureSessionForm(physicalCaptureRect: selectedRect, direction: dir)
                 self.activeScrollSession = session
@@ -1648,6 +1700,7 @@ public final class MainForm: NSWindow, NSWindowDelegate {
                     guard let self = self else { return }
                     self.activeScrollSession = nil
 
+                    var openedForegroundUI = false
                     if let resultBmp = stitchedResult, exitAction != .cancelled {
                         if self.quickCopyOnly || exitAction == .copyDirectly {
                             self.copyAndOptionalAutoSave(resultBmp, tag: scrollTag)
@@ -1656,8 +1709,10 @@ public final class MainForm: NSWindow, NSWindowDelegate {
                             let pin = PinWindowForm(sourceBitmap: resultBmp)
                             pin.showPin()
                         } else if exitAction == .saveDirectly {
+                            openedForegroundUI = true
                             self.saveBitmapDialog(resultBmp, tag: scrollTag)
                         } else if exitAction == .openEditor {
+                            openedForegroundUI = true
                             self.openPreviewAndOptionalAutoSave(
                                 resultBmp,
                                 titleTag: dir == .vertical ? L10n.titleVerticalScroll : L10n.titleHorizontalScroll,
@@ -1666,19 +1721,38 @@ public final class MainForm: NSWindow, NSWindowDelegate {
                         }
                     }
 
-                    self.restoreMainIfNeeded(wasMainVisible)
+                    self.restoreMainIfNeeded(
+                        wasMainVisible,
+                        wasMainFocused: wasMainFocused,
+                        previousExternalApp: previousExternalApp,
+                        restoreExternalFocus: !openedForegroundUI
+                    )
                 }
             }
         }
     }
 
-    private func restoreMainIfNeeded(_ wasMainVisible: Bool) {
+    private func restoreMainIfNeeded(
+        _ wasMainVisible: Bool,
+        wasMainFocused: Bool,
+        previousExternalApp: NSRunningApplication?,
+        restoreExternalFocus: Bool
+    ) {
         if wasMainVisible {
             UiTheme.refreshSystemTheme()
             self.appearance = NSAppearance(named: UiTheme.isDarkMode ? .darkAqua : .aqua)
             self.backgroundColor = UiTheme.bgDark
-            self.makeKeyAndOrderFront(nil)
+            if !restoreExternalFocus {
+                self.orderBack(nil)
+            } else if wasMainFocused {
+                self.makeKeyAndOrderFront(nil)
+            } else {
+                self.orderFront(nil)
+            }
             self.contentView?.needsDisplay = true
+        }
+        if restoreExternalFocus {
+            restoreExternalFocusIfNeeded(previousExternalApp)
         }
         captureWasNormalVisible = false
         isCapturing = false
